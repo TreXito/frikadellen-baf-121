@@ -4893,11 +4893,40 @@ async fn handle_window_interaction(
         }
         BotState::ClaimingPurchased => {
             if window_title.contains("Auction House") {
-                // Hardcoded slot 13 for "Your Bids" navigation — matches TypeScript clickWindow(bot, 13)
+                // Wait for ContainerSetContent to arrive and populate slots
                 tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
-                info!("[ClaimPurchased] Auction House opened - clicking slot 13 (Your Bids)");
-                click_window_slot(bot, &state.last_window_id, window_id, 13).await;
-            } else if window_title.contains("Your Bids") {
+                let menu = bot.menu().expect("client inventory unavailable");
+                let slots = menu.slots();
+                // Find the bids button by name like ClaimSold does for Manage
+                // Auctions. The hardcoded slot 13 (from the TypeScript layout)
+                // timed out on every claim in a "Co-op Auction House" (9 of 9 on
+                // 2026-11-26): that layout does not put the button there.
+                if let Some(i) = find_slot_by_name(&slots, "View Bids")
+                    .or_else(|| find_slot_by_name(&slots, "Your Bids"))
+                    .or_else(|| find_slot_by_name(&slots, "Bids"))
+                {
+                    info!("[ClaimPurchased] Clicking bids button at slot {}", i);
+                    click_window_slot(bot, &state.last_window_id, window_id, i as i16).await;
+                } else {
+                    // Log what the window does hold, so the next log tells us the
+                    // real button name instead of another silent timeout.
+                    let names: Vec<String> = slots
+                        .iter()
+                        .take(36)
+                        .enumerate()
+                        .filter_map(|(i, s)| {
+                            get_item_display_name_from_slot(s)
+                                .map(|n| format!("{}={}", i, remove_mc_colors(&n)))
+                        })
+                        .collect();
+                    warn!(
+                        "[ClaimPurchased] No bids button found by name in \"{}\"; clicking slot 13. Slots: {}",
+                        window_title,
+                        names.join(", ")
+                    );
+                    click_window_slot(bot, &state.last_window_id, window_id, 13).await;
+                }
+            } else if window_title.contains("Bids") {
                 info!("[ClaimPurchased] Your Bids opened - looking for Claim All or Sold item");
                 // Wait for ContainerSetContent to arrive and populate slots
                 tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
