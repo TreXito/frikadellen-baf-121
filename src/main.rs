@@ -6200,15 +6200,17 @@ async fn main() -> Result<()> {
             // Never start a span that would run past today's allowance: the day
             // ends when the budget runs out, not one whole span later. A disabled
             // budget (0) reports a huge remainder and leaves the span alone.
+            // Never below one minimum session either: a span cut to the last
+            // seconds of the budget is a 6 s login that the 60 s uptime tick
+            // never counts, so the day could never close (see day_is_over).
+            let min_session_secs = min_interval * 60;
             if let Some(day) = &stealth_day_sched {
                 let guard = frikadellen_baf::stealth::lock(day);
-                let budget = guard.budget_secs();
-                let remaining = if budget > 0 {
-                    budget.saturating_sub(guard.spent_secs())
-                } else {
-                    u64::MAX
-                };
-                interval_secs = interval_secs.min(remaining);
+                interval_secs = frikadellen_baf::stealth::plan_online_secs(
+                    interval_secs,
+                    guard.remaining_secs(),
+                    min_session_secs,
+                );
             }
             if stealth {
                 info!(
@@ -6243,7 +6245,7 @@ async fn main() -> Result<()> {
             let mut day_over_spent: Option<u64> = None;
             let break_secs = if let Some(day) = &stealth_day_sched {
                 let guard = frikadellen_baf::stealth::lock(day);
-                if guard.exceeded() {
+                if guard.day_is_over(min_session_secs) {
                     day_over_spent = Some(guard.spent_secs());
                     frikadellen_baf::stealth::long_break_secs(guard.spent_secs())
                 } else {

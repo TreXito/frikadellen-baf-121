@@ -58,6 +58,14 @@ pub fn draw_budget_secs(hint_secs: u64) -> u64 {
     sample_range(lo, hi)
 }
 
+/// Length of the next online span: the drawn length, cut to what is left of
+/// today's budget, but never below one minimum session. A last span shorter than
+/// that is the 8 s login/logout loop `day_is_over` guards against: one session
+/// of slight overrun before the night reads like a person, a 6 s login does not.
+pub fn plan_online_secs(drawn_secs: u64, remaining_secs: u64, min_session_secs: u64) -> u64 {
+    drawn_secs.min(remaining_secs.max(min_session_secs))
+}
+
 /// How long the account stays offline when the daily budget is spent.
 ///
 /// The day should end where a person's day ends: about 24h after it started,
@@ -184,6 +192,26 @@ impl StealthTracker {
         self.day.budget_secs > 0 && self.day.spent_secs >= self.day.budget_secs
     }
 
+    /// Online seconds left today; `u64::MAX` when the daily cap is disabled.
+    pub fn remaining_secs(&self) -> u64 {
+        if self.day.budget_secs == 0 {
+            u64::MAX
+        } else {
+            self.day.budget_secs.saturating_sub(self.day.spent_secs)
+        }
+    }
+
+    /// True when the day should end with the night off now: the budget is spent,
+    /// or what is left is shorter than one minimum session.
+    ///
+    /// Without the second half the day could never close. Online time is
+    /// counted on a 60 s tick, so a span clamped to the last few seconds of the
+    /// budget (live: 8 s left) adds nothing, the budget is never reached, and the
+    /// bot looped "online 0.1m / offline 70-125m" all night without trading.
+    pub fn day_is_over(&self, min_session_secs: u64) -> bool {
+        self.exceeded() || self.remaining_secs() < min_session_secs
+    }
+
     /// Roll over to a new day that starts after `offline_secs` of being logged
     /// off, with a freshly drawn allowance.
     pub fn start_new_day(&mut self, now_unix: u64, offline_secs: u64) {
@@ -284,6 +312,53 @@ mod tests {
             (14 * 3600 - 45 * 60..=14 * 3600 + 45 * 60).contains(&off),
             "{off}"
         );
+    }
+
+    #[test]
+    fn a_budget_a_few_seconds_short_still_ends_the_day() {
+        // Live state 2026-11-27: spent 34_920 of 34_928 s. The old check
+        // (spent >= budget) never fired, so the bot logged in for 0.1m and
+        // straight back out every 70-125 min for 8 hours.
+        let path = temp_path("nearly-spent");
+        let _ = std::fs::remove_file(&path);
+        let mut day = StealthTracker::load_from(path.clone(), "Notch", 1_000_000, 600 * 60);
+        let budget = day.budget_secs();
+        day.add_spent(budget - 8);
+        let min_session = 60 * 60;
+
+        assert!(!day.exceeded(), "the old check alone misses it");
+        assert_eq!(day.remaining_secs(), 8);
+        assert!(day.day_is_over(min_session));
+        // And the next span is a real session, not 8 s.
+        assert_eq!(
+            plan_online_secs(245 * 60, day.remaining_secs(), min_session),
+            min_session
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn plenty_of_budget_left_is_not_the_end_of_the_day() {
+        let path = temp_path("plenty-left");
+        let _ = std::fs::remove_file(&path);
+        let mut day = StealthTracker::load_from(path.clone(), "Notch", 1_000_000, 600 * 60);
+        day.add_spent(60);
+        assert!(!day.day_is_over(60 * 60));
+        // A drawn span longer than what is left is cut to the remainder...
+        let remaining = day.remaining_secs();
+        assert_eq!(
+            plan_online_secs(remaining + 999, remaining, 60 * 60),
+            remaining
+        );
+        // ...and a short draw is kept as drawn.
+        assert_eq!(plan_online_secs(70 * 60, remaining, 60 * 60), 70 * 60);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_disabled_cap_never_ends_the_day() {
+        assert_eq!(plan_online_secs(200 * 60, u64::MAX, 60 * 60), 200 * 60);
     }
 
     #[test]
