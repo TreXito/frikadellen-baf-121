@@ -7,8 +7,7 @@ use azalea_inventory::operations::ClickType;
 use azalea_protocol::packets::game::{
     c_set_display_objective::DisplaySlot, c_set_player_team::Method as TeamMethod,
     s_chat_command::ServerboundChatCommand, s_container_close::ServerboundContainerClose,
-    s_interact::InteractionHand, s_set_carried_item::ServerboundSetCarriedItem,
-    s_sign_update::ServerboundSignUpdate, s_use_item::ServerboundUseItem, ClientboundGamePacket,
+    s_sign_update::ServerboundSignUpdate, ClientboundGamePacket,
 };
 use azalea_protocol::packets::ConnectionProtocol;
 use bevy_app::AppExit;
@@ -831,8 +830,23 @@ impl BotClient {
             let rt = tokio::runtime::Runtime::new()
                 .expect("Failed to create tokio runtime for bot - this should never happen unless system resources are exhausted");
             rt.block_on(async move {
-                const RECONNECT_DELAY_SECS: u64 = 5;
                 loop {
+                    // Space logins like a player would, across restarts too
+                    // (see login_pacing): the first one after a long pause
+                    // goes at once, a crash loop backs off.
+                    let wait = crate::login_pacing::wait_before_login();
+                    if !wait.is_zero() {
+                        info!(
+                            "[Reconnect] Waiting {}s before logging in (login pacing)",
+                            wait.as_secs()
+                        );
+                        tokio::time::sleep(wait).await;
+                    }
+                    crate::login_pacing::record_attempt();
+                    let stable_timer = tokio::spawn(async {
+                        tokio::time::sleep(crate::login_pacing::STABLE_AFTER).await;
+                        crate::login_pacing::mark_stable();
+                    });
                     // Rebuild the accelerator plugin each attempt — it only wraps
                     // the shared Notify/info Arcs held by BotClientState.
                     let plugin = PacketAcceleratorPlugin::new(
@@ -874,6 +888,7 @@ impl BotClient {
                             .await
                     };
 
+                    stable_timer.abort();
                     match exit_result {
                         AppExit::Success => info!("Bot client exited (disconnected)"),
                         AppExit::Error(code) => {
@@ -891,13 +906,9 @@ impl BotClient {
                         break;
                     }
 
-                    // Bad disconnect (timeout/kick/network): reconnect after a delay.
-                    warn!(
-                        "[Reconnect] Bot disconnected unexpectedly — reconnecting in {}s",
-                        RECONNECT_DELAY_SECS
-                    );
-                    tokio::time::sleep(tokio::time::Duration::from_secs(RECONNECT_DELAY_SECS))
-                        .await;
+                    // Bad disconnect (timeout/kick/network): reconnect, paced at
+                    // the top of the loop.
+                    warn!("[Reconnect] Bot disconnected unexpectedly — reconnecting");
                 }
             });
         });
@@ -7376,37 +7387,17 @@ async fn handle_window_interaction(
                 match cookie_slot {
                     Some(idx) => {
                         info!("[Cookie] Found cookie at player inventory index {} — equipping and consuming", idx);
-                        // Convert player-range-relative index to hotbar slot (0-8).
-                        // Player slots: 0-26 = main inventory, 27-35 = hotbar (slots 36-44 in menu).
-                        // If cookie is already in hotbar (idx >= 27), select that hotbar slot.
-                        // Otherwise, move it to hotbar slot 0 first.
-                        let hotbar_slot: u16 = if idx >= 27 {
-                            // Already in hotbar — map to hotbar index 0-8
-                            (idx - 27) as u16
-                        } else {
-                            // Cookie is in main inventory — need to swap it to hotbar.
-                            // Open player inventory (container 0), click cookie slot, then hotbar slot 0.
-                            let inv_slot = (*player_range.start() + idx) as i16;
-                            // Pick up cookie
-                            click_window_slot(bot, &state.last_window_id, 0, inv_slot).await;
-                            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-                            // Place in hotbar slot 0 (slot 36 in player inventory container)
-                            click_window_slot(bot, &state.last_window_id, 0, 36).await;
-                            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-                            0
-                        };
-
-                        // Select the hotbar slot
-                        bot.write_packet(ServerboundSetCarriedItem { slot: hotbar_slot });
-                        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
-                        // Right-click to open the cookie GUI
-                        bot.write_packet(ServerboundUseItem {
-                            hand: InteractionHand::MainHand,
-                            seq: 0,
-                            y_rot: 0.0,
-                            x_rot: 0.0,
-                        });
+                        // Player slots: 0-26 = main inventory, 27-35 = hotbar.
+                        // A main-inventory cookie is moved to hotbar slot 0 first.
+                        if let Err(e) = use_inventory_item(bot, state, idx).await {
+                            warn!("[Cookie] Could not right-click the cookie: {e}");
+                            let _ = state.event_tx.send(BotEvent::ChatMessage(format!(
+                                "§f[§4BAF§f]: §c[AutoCookie] Could not use the cookie: {e}"
+                            )));
+                            *state.cookie_step.write() = CookieStep::Initial;
+                            *state.bot_state.write() = BotState::Idle;
+                            return;
+                        }
                         info!("[Cookie] Right-clicked cookie — waiting for cookie GUI");
 
                         // Transition to ConsumingCookie so the next OpenScreen event
@@ -9187,6 +9178,36 @@ fn send_raw_shift_click(bot: &Client, window_id: u8, slot: i16) {
     if !click_gate(window_id, slot) {
         return;
     }
+    let predicted = if *LEGACY_CLICK_SHAPE {
+        None
+    } else {
+        predicted_shift_click(bot, window_id, slot)
+    };
+    if let Some(click) = predicted {
+        // vanilla runs quickMoveStack on its own menu first, so the packet
+        // names the source slot and every destination slot it filled
+        let packet = match bot.with_registry_holder(|reg| ServerboundContainerClick {
+            container_id: window_id as i32,
+            state_id: click.state_id,
+            slot_num: slot,
+            button_num: 0,
+            click_type: ClickType::QuickMove,
+            changed_slots: click
+                .changed_slots
+                .iter()
+                .map(|(index, item)| (*index, vanilla_stack::hashed_stack(item, reg)))
+                .collect(),
+            carried_item: vanilla_stack::hashed_stack(&click.carried, reg),
+        }) {
+            Ok(packet) => packet,
+            Err(error) => {
+                error!("Cannot build shift-click without the active registry holder: {error}");
+                return;
+            }
+        };
+        write_raw_shift_click(bot, window_id, slot, packet);
+        return;
+    }
     let snapshot = if *LEGACY_CLICK_SHAPE {
         None
     } else {
@@ -9233,6 +9254,66 @@ fn send_raw_shift_click(bot: &Client, window_id: u8, slot: i16) {
             }
         },
     };
+    write_raw_shift_click(bot, window_id, slot, packet);
+}
+
+/// A shift-click on the open menu predicted like vanilla's
+/// `handleContainerInput`: `quickMoveStack` on what the client shows, so
+/// `changed_slots` holds the emptied source and the filled destinations.
+/// `None` when azalea does not have `window_id` open.
+fn predicted_shift_click(
+    bot: &Client,
+    window_id: u8,
+    slot: i16,
+) -> Option<azalea_client::inventory::PredictedClick> {
+    use azalea::entity::inventory::Inventory;
+    use azalea_client::inventory::{predict_click, ClickPrediction, PredictedClick};
+    use azalea_inventory::operations::{ClickOperation, QuickMoveClick};
+
+    bot.query_self::<(&Inventory, Option<&mut ClickPrediction>), _>(|(inventory, prediction)| {
+        let mut prediction = prediction?;
+        if inventory.id != window_id as i32 {
+            return None;
+        }
+        let view = prediction.view(inventory);
+        if !super::vanilla_menu::is_chest_menu(view.menu()) {
+            return Some(predict_click(
+                inventory,
+                &mut prediction,
+                &ClickOperation::QuickMove(QuickMoveClick::Left { slot: slot as u16 }),
+                &Default::default(),
+            ));
+        }
+        // azalea fills the player inventory in the wrong order for a chest,
+        // see vanilla_menu
+        let before = view.menu().slots();
+        let container_slots = *view.menu().player_slots_range().start();
+        let mut after = before.clone();
+        super::vanilla_menu::chest_shift_click(&mut after, container_slots, slot as usize);
+        let mut changed_slots = Vec::new();
+        for (index, (old, new)) in before.iter().zip(after.iter()).enumerate() {
+            if old != new {
+                changed_slots.push((index as u16, new.clone()));
+                prediction.slots.insert(index as u16, new.clone());
+            }
+        }
+        prediction.carried = Some(view.carried.clone());
+        Some(PredictedClick {
+            state_id: inventory.state_id,
+            changed_slots,
+            carried: view.carried,
+        })
+    })
+    .ok()
+    .flatten()
+}
+
+fn write_raw_shift_click(
+    bot: &Client,
+    window_id: u8,
+    slot: i16,
+    packet: azalea_protocol::packets::game::s_container_click::ServerboundContainerClick,
+) {
     let in_game = std::cell::Cell::new(true);
     if let Err(error) = bot.with_raw_connection_mut(|mut raw_conn| {
         if !raw_game_write_allowed(raw_conn.state, "shift-click") {
@@ -9259,34 +9340,177 @@ fn send_raw_shift_click(bot: &Client, window_id: u8, slot: i16) {
     info!("Raw shift-clicked slot {} in window {}", slot, window_id);
 }
 
-/// Move the player-inventory item at player-range-relative index `rel_idx` into a
-/// hotbar slot, select it, and right-click to use it (opens the Abiphone).
-async fn select_and_use_item(bot: &Client, state: &BotClientState, rel_idx: usize) {
-    let player_start = *bot
+/// The id of the menu azalea has open: 0 when only the player's inventory is
+/// up, `None` outside game state (no inventory then).
+fn open_menu_id(bot: &Client) -> Option<i32> {
+    bot.component::<azalea::entity::inventory::Inventory>()
+        .ok()
+        .map(|inventory| inventory.id)
+}
+
+/// The cursor a vanilla client would show: azalea's pending click guess, or
+/// the server's cursor when there is none.
+fn predicted_cursor_empty(bot: &Client) -> bool {
+    use azalea::entity::inventory::Inventory;
+    use azalea_client::inventory::ClickPrediction;
+
+    bot.query_self::<(&Inventory, Option<&ClickPrediction>), _>(|(inventory, prediction)| {
+        let carried = prediction
+            .and_then(|p| p.carried.clone())
+            .unwrap_or_else(|| inventory.carried.clone());
+        !carried.is_present()
+    })
+    .unwrap_or(true)
+}
+
+/// Write `container_close(window_id)` straight to the socket, in game state
+/// only. Returns whether it went out.
+fn write_container_close(bot: &Client, window_id: u8) -> bool {
+    let sent = std::cell::Cell::new(false);
+    if let Err(error) = bot.with_raw_connection_mut(|mut raw_conn| {
+        if !raw_game_write_allowed(raw_conn.state, "container close") {
+            return;
+        }
+        match raw_conn.write(ServerboundContainerClose {
+            container_id: window_id as i32,
+        }) {
+            Ok(()) => sent.set(true),
+            Err(e) => error!(
+                "raw container close write failed (window {}): {e}",
+                window_id
+            ),
+        }
+    }) {
+        error!("Cannot send raw container close without an active connection: {error}");
+    }
+    sent.get()
+}
+
+/// Vanilla's `closeContainer` sends the close and then runs
+/// `clientSideCloseContainer`: the open menu becomes the inventory menu again,
+/// with an empty cursor and no click guesses. azalea never sees a raw close,
+/// so without this `bot.menu()` kept returning the closed chest, and every
+/// window-0 click computed from it used the chest's slot numbers.
+///
+/// Only when azalea still has exactly `window_id` open: a newer menu the
+/// server opened meanwhile is not ours to close.
+fn apply_clientside_close(bot: &Client, window_id: u8) {
+    use azalea::entity::inventory::Inventory;
+    use azalea_client::inventory::ClientsideCloseContainerEvent;
+
+    let mut ecs = bot.ecs.write();
+    let still_open = ecs
+        .get::<Inventory>(bot.entity)
+        .is_some_and(|inventory| inventory.id == window_id as i32 && inventory.id != 0);
+    if still_open {
+        ecs.trigger(ClientsideCloseContainerEvent { entity: bot.entity });
+    }
+}
+
+/// Close whatever container is open, so what follows happens with only the
+/// player's inventory up. A vanilla client has one screen at a time: it
+/// cannot click its own inventory, pick a hotbar slot or right-click an item
+/// while a chest screen is open. Returns false when one is still open.
+async fn close_open_container(bot: &Client, handlers: &BotEventHandlers) -> bool {
+    let Some(id) = open_menu_id(bot) else {
+        return false;
+    };
+    if id == 0 {
+        return true;
+    }
+    let id = id as u8;
+    if handlers.current_window_id() == Some(id) {
+        send_raw_close(bot, id, handlers);
+    } else if write_container_close(bot, id) {
+        // azalea holds a container our tracking forgot; vanilla's screen
+        // would still be up, so it is closed the same way
+        apply_clientside_close(bot, id);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    open_menu_id(bot) == Some(0)
+}
+
+/// Bring the main-inventory stack at `rel_idx` (0-26) to hotbar slot 0 the
+/// way a player does it: open the inventory (client-side, no packet), pick
+/// the stack up, put it on hotbar slot 0, put whatever was there back where
+/// the stack came from, and close the inventory, which sends
+/// `container_close(0)`.
+///
+/// The old two-click move left the swapped-out stack on the cursor, never
+/// closed window 0, and ran while the shop window was still open.
+async fn move_to_first_hotbar_slot(
+    bot: &Client,
+    state: &BotClientState,
+    rel_idx: usize,
+) -> std::result::Result<(), String> {
+    let main_start = bot
         .menu()
-        .expect("client inventory unavailable")
-        .player_slots_range()
-        .start();
-    let hotbar_slot: u16 = if rel_idx >= 27 {
-        // Already in the hotbar (indices 27-35 → hotbar 0-8).
-        (rel_idx - 27) as u16
+        .map(|menu| *menu.player_slots_range().start())
+        .map_err(|_| "no inventory (not in game)".to_string())?;
+    let source = (main_start + rel_idx) as i16;
+    // window 0 numbering: hotbar slot 0 is menu slot 36
+    let hotbar_first: i16 = 36;
+
+    for (n, slot) in [source, hotbar_first, source].into_iter().enumerate() {
+        // the third click only puts back what hotbar slot 0 held
+        if n == 2 && predicted_cursor_empty(bot) {
+            break;
+        }
+        if open_menu_id(bot) != Some(0) {
+            return Err("a container opened while moving the item".to_string());
+        }
+        click_window_slot(bot, &state.last_window_id, 0, slot).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    if !predicted_cursor_empty(bot) {
+        warn!("[UseItem] Cursor still holds a stack after the move; closing returns it");
+    }
+    write_container_close(bot, 0);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    Ok(())
+}
+
+/// Right-click the item in player slot `rel_idx` (0-26 main inventory, 27-35
+/// hotbar) the way vanilla does.
+///
+/// Pressing a hotbar key only changes the selected slot; the next tick's
+/// `ensureHasSentCarriedItem` sends `set_carried_item` if, and only if, it
+/// changed. `startUseItem` then sends `use_item` with the next
+/// block-prediction sequence and the player's real rotation. The raw packets
+/// this replaced sent `set_carried_item` even when nothing changed, and
+/// `use_item` with sequence 0 (vanilla starts at 1) and rotation 0/0, which
+/// the server applies, snapping the head to 0/0 on every use.
+async fn use_inventory_item(
+    bot: &Client,
+    state: &BotClientState,
+    rel_idx: usize,
+) -> std::result::Result<(), String> {
+    if !close_open_container(bot, &state.handlers).await {
+        return Err("a container is still open".to_string());
+    }
+    let hotbar_slot = if rel_idx >= 27 {
+        (rel_idx - 27) as u8
     } else {
-        // In the main inventory: pick it up and drop it into hotbar slot 0 (slot 36).
-        let inv_slot = (player_start + rel_idx) as i16;
-        click_window_slot(bot, &state.last_window_id, 0, inv_slot).await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        click_window_slot(bot, &state.last_window_id, 0, 36).await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        move_to_first_hotbar_slot(bot, state, rel_idx).await?;
         0
     };
-    bot.write_packet(ServerboundSetCarriedItem { slot: hotbar_slot });
+    if hotbar_slot > 8 || connection_state(bot) != Some(ConnectionProtocol::Game) {
+        return Err("not in game".to_string());
+    }
+    bot.set_selected_hotbar_slot(hotbar_slot);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    bot.write_packet(ServerboundUseItem {
-        hand: InteractionHand::MainHand,
-        seq: 0,
-        y_rot: 0.0,
-        x_rot: 0.0,
-    });
+    if connection_state(bot) != Some(ConnectionProtocol::Game) || open_menu_id(bot) != Some(0) {
+        return Err("left game or a container opened before the right-click".to_string());
+    }
+    if let Ok(hit) = bot.hit_result() {
+        if !hit.miss() {
+            // vanilla sends use_item_on / interact for what the crosshair is
+            // on; azalea does the same
+            debug!("[UseItem] Crosshair is on a block or entity, not air");
+        }
+    }
+    bot.start_use_item();
+    Ok(())
 }
 
 /// Entry point spawned from the purchase handler. Confirms the buy is a drill with
@@ -9362,7 +9586,7 @@ async fn drill_parts_inner(
     let (abi_idx, abi_name) = find_in_player_inv(bot, |n| n.contains("abiphone"))
         .ok_or_else(|| "no abiphone in inventory".to_string())?;
     info!("[DrillParts] Opening {}", abi_name);
-    select_and_use_item(bot, state, abi_idx).await;
+    use_inventory_item(bot, state, abi_idx).await?;
 
     // 2. Wait for the contacts screen and find Jotraeline Greatforge by name.
     let jot_slot = wait_for_slot_named(
@@ -9452,39 +9676,20 @@ async fn drill_parts_inner(
 /// #01E34397, one packet category up.
 fn send_raw_close(bot: &Client, window_id: u8, handlers: &BotEventHandlers) {
     if handlers.current_window_id() != Some(window_id) {
+        // Leave the tracking alone: when another window is tracked, it is the
+        // one the server has open now, and forgetting it let the next command
+        // go out over an open container (SafeClose saw nothing to close).
         debug!(
             "Not closing window {} (currently tracked open window: {:?}) — \
              server-side close/rebuild already unwound it",
             window_id,
             handlers.current_window_id()
         );
-        handlers.clear_window_tracking();
         return;
     }
-    if let Err(error) = bot.with_raw_connection_mut(|mut raw_conn| {
-        if !raw_game_write_allowed(raw_conn.state, "container close") {
-            return;
-        }
-        if let Err(e) = raw_conn.write(ServerboundContainerClose {
-            container_id: window_id as i32,
-        }) {
-            error!(
-                "raw container close write failed (window {}): {e}",
-                window_id
-            );
-        }
-    }) {
-        error!("Cannot send raw container close without an active connection: {error}");
+    if write_container_close(bot, window_id) {
+        apply_clientside_close(bot, window_id);
     }
-    // Vanilla drops the closed menu and its unanswered click guesses with it,
-    // and the inventory menu it returns to has an empty cursor. azalea does
-    // not see this close, so reset the guesses here.
-    let _ =
-        bot.query_self::<Option<&mut azalea_client::inventory::ClickPrediction>, _>(|prediction| {
-            if let Some(mut prediction) = prediction {
-                prediction.reset(Some(azalea_inventory::ItemStack::Empty));
-            }
-        });
     handlers.clear_window_tracking();
     debug!("Raw-closed window {}", window_id);
 }

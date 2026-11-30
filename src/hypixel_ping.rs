@@ -81,10 +81,43 @@ static PING_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PING_TOKEN: AtomicU64 = AtomicU64::new(0);
 static PING_SENT_MICROS: AtomicU64 = AtomicU64::new(0);
 
+/// Where vanilla's clock would have stood when this process started. Vanilla
+/// puts `Util.getMillis()` (`System.nanoTime() / 1e6`) in every ping token,
+/// and that clock counts from boot on Linux and Windows.
+static CLOCK_ORIGIN_MS: Lazy<u64> = Lazy::new(|| {
+    let _ = *PROCESS_START;
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|uptime| uptime.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|secs| (secs * 1000.0) as u64)
+        // no /proc: a machine up between one hour and three days
+        .unwrap_or_else(|| rand::random_range(3_600_000..259_200_000))
+});
+
+/// vanilla `Util.getMillis()`: the ping token a vanilla client sends, both on
+/// the game connection (F3 network chart) and in a server-list status ping.
+pub fn vanilla_millis() -> u64 {
+    let origin = *CLOCK_ORIGIN_MS;
+    origin + PROCESS_START.elapsed().as_millis() as u64
+}
+
 /// Allocate a token for a new ping and record its send time. The returned token
 /// must be placed in `ServerboundPingRequest.time`.
+///
+/// The token is [`vanilla_millis`], as vanilla's `PingDebugMonitor` sends;
+/// a counter from 1 is a token no vanilla client sends. It is bumped past the
+/// last one so two pings in the same millisecond never share it.
 pub fn ping_request_started() -> u64 {
-    let token = PING_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = vanilla_millis();
+    let mut last = PING_COUNTER.load(Ordering::Relaxed);
+    let token = loop {
+        let token = now.max(last + 1);
+        match PING_COUNTER.compare_exchange_weak(last, token, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => break token,
+            Err(seen) => last = seen,
+        }
+    };
     PING_SENT_MICROS.store(
         PROCESS_START.elapsed().as_micros() as u64,
         Ordering::Relaxed,
@@ -182,8 +215,8 @@ pub async fn ping_once(host: &str, port: u16, timeout: Duration) -> Result<Durat
         let mut resp = vec![0u8; resp_len as usize];
         stream.read_exact(&mut resp).await?;
 
-        // Ping with a timestamp token; time only the round-trip.
-        let token: i64 = 0x0BAF_C0DE_1234_5678;
+        // Ping with vanilla's token, Util.getMillis(); time only the round-trip.
+        let token = vanilla_millis() as i64;
         let mut pi = Vec::new();
         write_varint(&mut pi, 0x01);
         pi.extend_from_slice(&token.to_be_bytes());
@@ -243,14 +276,28 @@ pub async fn measure(count: usize, gap: Duration) -> Result<PingStats> {
     })
 }
 
+/// Whether the background refresher should probe now: only bed timing reads
+/// the figure, and only while adaptive timing is on and the live connection
+/// has no RTT of its own.
+fn background_probe_wanted() -> bool {
+    adaptive_bed_enabled() && latest_live_ping_ms().is_none()
+}
+
 /// Spawn a background task that refreshes [`LATEST_PING_MS`] every `interval`
-/// (4 pings each pass) so bed timing always has a recent figure.
+/// (4 pings each pass), but only while [`background_probe_wanted`].
+///
+/// A vanilla client status-pings a server while its multiplayer screen is
+/// open. Four status pings a minute, around the clock, from the machine's own
+/// address (the probe does not go through the bot's proxy) were sent whether
+/// or not anything used the figure.
 pub fn spawn_background_refresher(interval: Duration) {
     tokio::spawn(async move {
         // Small initial delay so startup isn't competing for the network.
         tokio::time::sleep(Duration::from_secs(10)).await;
         loop {
-            let _ = measure(4, Duration::from_millis(200)).await;
+            if background_probe_wanted() {
+                let _ = measure(4, Duration::from_millis(200)).await;
+            }
             tokio::time::sleep(interval).await;
         }
     });
@@ -262,6 +309,15 @@ mod tests {
     fn targets_minecraft_26_3_protocol() {
         assert_eq!(azalea_protocol::packets::VERSION_NAME, "26.3");
         assert_eq!(azalea_protocol::packets::PROTOCOL_VERSION, 777);
+    }
+
+    #[test]
+    fn ping_tokens_count_like_vanillas_clock() {
+        let first = super::ping_request_started();
+        let second = super::ping_request_started();
+        assert!(second > first);
+        // vanilla's Util.getMillis(), not a counter from 1
+        assert!(first + 1_000 >= super::vanilla_millis());
     }
 
     #[test]
