@@ -262,14 +262,21 @@ impl ConfigPacketHandler<'_> {
         debug!("Got show dialog packet {p:?}");
     }
     pub fn code_of_conduct(&mut self, p: &ClientboundCodeOfConduct) {
-        // Vanilla shows the code of conduct and waits for the player to accept
-        // it; the server does not finish configuration before that. azalea
-        // never answers, so this phase cannot finish on its own.
-        warn!(
-            target: crate::connection::PROTOCOL_LOG_TARGET,
-            "Server sent a code of conduct in configuration ({} chars); it is not accepted, the transfer will wait",
+        // vanilla's handleCodeOfConduct sends the accept straight away when
+        // this server's code was accepted before (ServerData
+        // .hasAcceptedCodeOfConduct), otherwise once the player clicks accept.
+        // The server holds configuration until it gets it, so never answering
+        // stalls the transfer until the server times us out.
+        debug!(
+            "Accepting the server's code of conduct ({} chars)",
             p.code_of_conduct.len()
         );
+        as_system::<Commands>(self.ecs, |mut commands| {
+            commands.trigger(SendConfigPacketEvent::new(
+                self.player,
+                ServerboundAcceptCodeOfConduct,
+            ));
+        });
     }
     pub fn post_effects(&mut self, p: &ClientboundPostEffects) {
         debug!("Got post effects packet {p:?}");

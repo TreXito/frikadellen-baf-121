@@ -14,6 +14,7 @@ pub mod hypixel_ping;
 pub mod hypixel_status;
 pub mod inventory;
 pub mod logging;
+pub mod login_pacing;
 pub mod profit;
 pub mod session;
 pub mod state;

@@ -5,7 +5,7 @@ use azalea_protocol::packets::game::ServerboundPlayerLoaded;
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
 
-use crate::{mining::MiningSystems, packet::game::SendGamePacketEvent};
+use crate::{client::InGameState, mining::MiningSystems, packet::game::SendGamePacketEvent};
 
 pub struct PlayerLoadedPlugin;
 impl Plugin for PlayerLoadedPlugin {
@@ -41,6 +41,9 @@ pub fn player_loaded_packet(
             // some other conditions) before sending PlayerLoaded. see LevelLoadStatusManager.tick
             // in the decompiled source
             With<InLoadedChunk>,
+            // a game packet; never in configuration, where Hypixel's transfers
+            // leave us between two logins
+            With<InGameState>,
         ),
     >,
 ) {

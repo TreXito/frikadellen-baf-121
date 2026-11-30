@@ -75,7 +75,7 @@ pub fn handle_send_chat_kind_event(
                     salt,
                     signature,
                     // TODO: implement last_seen_messages
-                    last_seen_messages: LastSeenMessagesUpdate::default(),
+                    last_seen_messages: empty_last_seen_update(),
                 }
             }
             .into_variant(),
@@ -86,6 +86,32 @@ pub fn handle_send_chat_kind_event(
         };
 
         commands.trigger(SendGamePacketEvent::new(event.entity, packet));
+    }
+}
+
+/// The last-seen update vanilla sends when it has seen no signed message: no
+/// offset, nothing acknowledged, and the checksum of an empty list.
+///
+/// Vanilla's `LastSeenMessages.computeChecksum` starts at 1 and maps a zero
+/// byte to 1, so a vanilla client never sends checksum 0 (the server reads 0
+/// as "ignore the checksum"). `Default` would send exactly that 0.
+pub fn empty_last_seen_update() -> LastSeenMessagesUpdate {
+    LastSeenMessagesUpdate {
+        checksum: last_seen_checksum(std::iter::empty()),
+        ..Default::default()
+    }
+}
+
+/// vanilla's `LastSeenMessages.computeChecksum` over the per-signature
+/// checksums (`MessageSignature.checksum`) of the acknowledged messages
+pub fn last_seen_checksum(signature_checksums: impl IntoIterator<Item = i32>) -> u8 {
+    let mut checksum: i32 = 1;
+    for entry in signature_checksums {
+        checksum = checksum.wrapping_mul(31).wrapping_add(entry);
+    }
+    match checksum as u8 {
+        0 => 1,
+        b => b,
     }
 }
 
