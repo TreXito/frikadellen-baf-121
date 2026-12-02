@@ -8726,6 +8726,13 @@ fn apply_clientside_close(bot: &Client, window_id: u8) {
 /// player's inventory up. A vanilla client has one screen at a time: it
 /// cannot click its own inventory, pick a hotbar slot or right-click an item
 /// while a chest screen is open. Returns false when one is still open.
+/// A pause of `base_ms` stretched by 0-60%, for the GUI steps a player
+/// paces by eye: the same gap to the millisecond every time is a pattern no
+/// player produces.
+fn human_pause(base_ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(base_ms + rand::random_range(0..=base_ms * 3 / 5))
+}
+
 async fn close_open_container(bot: &Client, handlers: &BotEventHandlers) -> bool {
     let Some(id) = open_menu_id(bot) else {
         return false;
@@ -8741,7 +8748,7 @@ async fn close_open_container(bot: &Client, handlers: &BotEventHandlers) -> bool
         // would still be up, so it is closed the same way
         apply_clientside_close(bot, id);
     }
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(human_pause(300)).await;
     open_menu_id(bot) == Some(0)
 }
 
@@ -8775,13 +8782,13 @@ async fn move_to_first_hotbar_slot(
             return Err("a container opened while moving the item".to_string());
         }
         click_window_slot(bot, &state.last_window_id, 0, slot).await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tokio::time::sleep(human_pause(300)).await;
     }
     if !predicted_cursor_empty(bot) {
         warn!("[UseItem] Cursor still holds a stack after the move; closing returns it");
     }
     write_container_close(bot, 0);
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tokio::time::sleep(human_pause(200)).await;
     Ok(())
 }
 
@@ -8813,7 +8820,7 @@ async fn use_inventory_item(
         return Err("not in game".to_string());
     }
     bot.set_selected_hotbar_slot(hotbar_slot);
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tokio::time::sleep(human_pause(500)).await;
     if connection_state(bot) != Some(ConnectionProtocol::Game) || open_menu_id(bot) != Some(0) {
         return Err("left game or a container opened before the right-click".to_string());
     }
