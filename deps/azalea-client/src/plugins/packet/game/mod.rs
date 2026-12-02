@@ -8,8 +8,8 @@ use azalea_core::{
     position::{ChunkPos, Vec3},
 };
 use azalea_entity::{
-    Dead, EntityBundle, EntityKindComponent, HasClientLoaded, LoadedBy, LocalEntity, LookDirection,
-    Physics, PlayerAbilities, Position,
+    Dead, EntityBundle, EntityKindComponent, HasClientLoaded, InLoadedChunk, LoadedBy, LocalEntity,
+    LookDirection, Physics, PlayerAbilities, Position,
     effect_events::{AddEffectEvent, RemoveEffectsEvent},
     indexing::{EntityIdIndex, EntityUuidIndex},
     inventory::Inventory,
@@ -38,7 +38,8 @@ use crate::{
     disconnect::DisconnectEvent,
     interact::BlockStatePredictionHandler,
     inventory::{
-        ClickPrediction, ClientsideCloseContainerEvent, MenuOpenedEvent, SetContainerContentEvent,
+        ClickPrediction, ClientsideCloseContainerEvent, LastSentSelectedHotbarSlot,
+        MenuOpenedEvent, SetContainerContentEvent,
     },
     local_player::{Experience, Hunger, PreviousGameMode, TabList, TabListResource, WorldHolder},
     movement::{KnockbackData, KnockbackEvent},
@@ -326,7 +327,19 @@ impl GamePacketHandler<'_> {
                     PreviousGameMode(p.common.previous_game_type.into()),
                     entity_bundle,
                     TicksConnected(0),
+                    // vanilla's handleLogin builds a fresh MultiPlayerGameMode,
+                    // whose carriedIndex starts at 0: a held slot the server
+                    // sets next is echoed with set_carried_item, and the slot
+                    // the previous server knew is forgotten
+                    LastSentSelectedHotbarSlot { slot: 0 },
                 ));
+                // vanilla's handleLogin calls setClientLoaded(false): the
+                // player does not tick or send movement, and player_loaded is
+                // sent again once the new level is ready. Hypixel logs us in
+                // again after every server transfer, so without this the
+                // marker from the first server survives and no player_loaded
+                // is ever sent for the next one.
+                commands.entity(self.player).remove::<HasClientLoaded>();
 
                 azalea_entity::indexing::add_entity_to_indexes(
                     entity_id,
@@ -1534,7 +1547,13 @@ impl GamePacketHandler<'_> {
                     .entity(self.player)
                     .insert(crate::client::InConfigState)
                     .remove::<crate::JoinedClientBundle>()
-                    .remove::<EntityBundle>();
+                    .remove::<EntityBundle>()
+                    // vanilla drops the whole game listener and player here;
+                    // the next login starts unloaded and sends player_loaded.
+                    // InLoadedChunk goes too: without a Position nothing
+                    // refreshes it during configuration, and a stale one
+                    // would claim the next world is already loaded
+                    .remove::<(HasClientLoaded, InLoadedChunk)>();
 
                 world_holder.reset();
             },

@@ -3,6 +3,7 @@ mod handlers;
 pub mod packet_dump;
 mod resource_packs;
 mod sign_text;
+pub mod vanilla_menu;
 mod vanilla_stack;
 
 pub use client::{
