@@ -56,6 +56,12 @@ fn default_filter() -> EnvFilter {
         // reads like a security warning and lands in front of customers. Real
         // rustls problems are logged at error and still come through.
         .add_directive("rustls::msgs::handshake=error".parse().unwrap())
+        // "The client's Event channel has more than 1,000 items!": logged once
+        // per process when the login burst (island chunks and entities)
+        // briefly queues events; the queue drains within a second. Every
+        // warning in azalea::swarm is one of these queue-size notes; its
+        // errors still come through.
+        .add_directive("azalea::swarm=error".parse().unwrap())
 }
 
 pub fn init_logger() -> Result<()> {
@@ -492,6 +498,19 @@ mod tests {
             seen.is_empty(),
             "the per-connection SNI warning must not reach the console, got: {seen:?}"
         );
+    }
+
+    /// The once-per-login event-queue note is noise; swarm errors are not.
+    #[test]
+    fn the_event_channel_note_is_hidden_but_swarm_errors_are_not() {
+        let seen = targets_passing_default_filter(|| {
+            tracing::warn!(
+                target: "azalea::swarm",
+                "The client's Event channel has more than 1,000 items!"
+            );
+            tracing::error!(target: "azalea::swarm", "something actually broke");
+        });
+        assert_eq!(seen.len(), 1, "only the error may pass, got: {seen:?}");
     }
 
     /// Suppressing the noise must not blind us to genuine TLS failures.
