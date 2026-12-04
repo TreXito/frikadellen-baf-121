@@ -231,6 +231,29 @@ mod tests {
         assert!(!BotState::Selling.allows_commands());
         assert!(!BotState::Purchasing.allows_commands());
     }
+
+    #[test]
+    fn ah_countdown_never_cuts_off_an_auction_house_workflow() {
+        for state in [
+            BotState::Startup,
+            BotState::Purchasing,
+            BotState::Claiming,
+            BotState::ClaimingPurchased,
+            BotState::ClaimingSold,
+            BotState::CancellingAuction,
+        ] {
+            assert!(!state.yields_to_ah_countdown(), "{state:?}");
+        }
+        for state in [
+            BotState::Idle,
+            BotState::Bazaar,
+            BotState::ManagingOrders,
+            BotState::InstaSelling,
+            BotState::SellingInventoryBz,
+        ] {
+            assert!(state.yields_to_ah_countdown(), "{state:?}");
+        }
+    }
 }
 
 /// Bot state enum
@@ -266,6 +289,28 @@ impl BotState {
     /// style states may accept new commands while GUI workflows are active.
     pub fn allows_commands(&self) -> bool {
         matches!(self, BotState::Idle | BotState::GracePeriod)
+    }
+
+    /// Whether COFL's "flips in 10 seconds" countdown may cut this workflow off
+    /// (forget the open window and drop to Idle) to free the bot for AH flips.
+    ///
+    /// Auction House workflows are never cut off. Their next window is usually
+    /// already in flight when the countdown lands: on 2026-12-01 a claim clicked
+    /// an expired auction, the countdown forced Idle 52 ms later, and the
+    /// claim's "BIN Auction View" then opened while Idle and was run through the
+    /// buy flow, which pre-clicked a confirm window that never opened. That click
+    /// into a non-existent container was followed by a 30-day Watchdog ban.
+    /// These flows finish in a second or two, long before the flips arrive.
+    pub fn yields_to_ah_countdown(&self) -> bool {
+        !matches!(
+            self,
+            BotState::Startup
+                | BotState::Purchasing
+                | BotState::Claiming
+                | BotState::ClaimingPurchased
+                | BotState::ClaimingSold
+                | BotState::CancellingAuction
+        )
     }
 }
 

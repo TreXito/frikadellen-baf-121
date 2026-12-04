@@ -76,6 +76,36 @@ pub fn to_title_case(s: &str) -> String {
         .join(" ")
 }
 
+/// Longest line the vanilla chat box accepts, leading `/` included.
+pub const VANILLA_CHAT_MAX_CHARS: usize = 256;
+
+/// Reduce `text` to what a vanilla client can put in a chat message or command.
+///
+/// The vanilla chat box refuses `§`, control characters and DEL
+/// (`StringUtil.isAllowedChatCharacter`), and stops at 256 characters. A packet
+/// carrying anything else cannot come from a real client: Hypixel kicks it with
+/// "Illegal characters in chat". Colour codes are dropped together with their
+/// code character, so `§cRed Gift` becomes `Red Gift`, which is what a person
+/// would have typed.
+pub fn vanilla_chat_text(text: &str) -> String {
+    remove_minecraft_colors(text)
+        .chars()
+        .filter(|&c| c != '§' && c >= ' ' && c != '\u{7f}')
+        .take(VANILLA_CHAT_MAX_CHARS)
+        .collect()
+}
+
+/// The `/bz` search term for an order: the item tag when COFL sent one, else the
+/// title-cased item name with its colour codes removed. COFL's `placeOrder`
+/// names can carry them (`§cRed Gift`), and `to_title_case` alone would turn
+/// that into `§cred Gift`.
+pub fn bazaar_search_term(item_name: &str, item_tag: Option<&str>) -> String {
+    match item_tag.filter(|t| !t.is_empty()) {
+        Some(tag) => tag.to_string(),
+        None => to_title_case(&remove_minecraft_colors(item_name)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +131,42 @@ mod tests {
         assert_eq!(to_title_case("hello world"), "Hello World");
         assert_eq!(to_title_case("HELLO WORLD"), "Hello World");
         assert_eq!(to_title_case("hello"), "Hello");
+    }
+
+    #[test]
+    fn vanilla_chat_text_drops_what_the_chat_box_refuses() {
+        // The exact command that got an account kicked on 2026-12-01.
+        assert_eq!(vanilla_chat_text("/bz §cred Gift"), "/bz red Gift");
+        assert_eq!(vanilla_chat_text("/bz Red\u{7f} Gift\n"), "/bz Red Gift");
+        assert_eq!(vanilla_chat_text("/msg a\u{0}b"), "/msg ab");
+        assert_eq!(vanilla_chat_text("trailing §"), "trailing ");
+        assert_eq!(
+            vanilla_chat_text("/viewauction fbec42c4675540d589ee28345f6cb515"),
+            "/viewauction fbec42c4675540d589ee28345f6cb515"
+        );
+        assert_eq!(
+            vanilla_chat_text("/tip SuburbanCelery smash"),
+            "/tip SuburbanCelery smash"
+        );
+        let long = "a".repeat(300);
+        assert_eq!(
+            vanilla_chat_text(&long).chars().count(),
+            VANILLA_CHAT_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn bazaar_search_term_strips_colour_codes_from_cofl_names() {
+        assert_eq!(bazaar_search_term("§cRed Gift", None), "Red Gift");
+        assert_eq!(
+            bazaar_search_term("King Minos Shard", None),
+            "King Minos Shard"
+        );
+        assert_eq!(
+            bazaar_search_term("§cRed Gift", Some("RED_GIFT")),
+            "RED_GIFT"
+        );
+        assert_eq!(bazaar_search_term("§cRed Gift", Some("")), "Red Gift");
     }
 
     #[test]
