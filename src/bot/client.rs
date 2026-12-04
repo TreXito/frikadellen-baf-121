@@ -141,6 +141,25 @@ fn next_container_id(window_id: u8) -> u8 {
         window_id + 1
     }
 }
+
+/// How long a hand-sent `/viewauction` arms the Idle auto-buy. Hypixel opens
+/// the view within one round trip, so a few seconds covers any lag spike.
+const MANUAL_VIEWAUCTION_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a chat command opens an auction view by hand (`/viewauction <uuid>`).
+fn is_viewauction_command(message: &str) -> bool {
+    message
+        .trim_start()
+        .get(..13)
+        .is_some_and(|head| head.eq_ignore_ascii_case("/viewauction "))
+}
+
+/// Whether a BIN Auction View that opened while Idle was asked for by hand:
+/// a `/viewauction` went out within [`MANUAL_VIEWAUCTION_TTL`] of `now`.
+fn manual_viewauction_armed(armed_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    armed_at.is_some_and(|t| now.saturating_duration_since(t) <= MANUAL_VIEWAUCTION_TTL)
+}
+
 /// Brief delay after closing a stale window so Hypixel processes the
 /// container-close packet before the next command is sent.
 const WINDOW_CLOSE_DELAY_MS: u64 = 150;
@@ -771,6 +790,7 @@ impl BotClient {
             last_buy_via_bed: Arc::new(RwLock::new(None)),
             grace_period_spam_active: Arc::new(AtomicBool::new(false)),
             pending_purchase_at_ms: Arc::new(RwLock::new(None)),
+            manual_viewauction_at: Arc::new(RwLock::new(None)),
             bed_timing_active: Arc::new(AtomicBool::new(false)),
             skip_click_sent: Arc::new(AtomicBool::new(false)),
             escrow_seen: Arc::new(AtomicBool::new(false)),
@@ -1532,6 +1552,11 @@ pub struct BotClientState {
     /// local `Instant` only when a bed (grace-period) is detected in the BIN
     /// Auction View **and** bedtiming mode is enabled.
     pub pending_purchase_at_ms: Arc<RwLock<Option<i64>>>,
+    /// When a hand-sent `/viewauction` (web panel, console, COFL `execute`) last
+    /// went out. A BIN Auction View that opens while Idle is only run through the
+    /// buy flow if it follows one of these within [`MANUAL_VIEWAUCTION_TTL`];
+    /// any other Idle auction view (a claim cut short, a stray click) is left alone.
+    pub manual_viewauction_at: Arc<RwLock<Option<std::time::Instant>>>,
     /// Set to true while the bot is waiting for a bed (grace-period) to expire so
     /// the 5-second GUI watchdog does not incorrectly auto-close the BIN Auction View.
     pub bed_timing_active: Arc<AtomicBool>,
@@ -1717,6 +1742,7 @@ impl Default for BotClientState {
             last_buy_via_bed: Arc::new(RwLock::new(None)),
             grace_period_spam_active: Arc::new(AtomicBool::new(false)),
             pending_purchase_at_ms: Arc::new(RwLock::new(None)),
+            manual_viewauction_at: Arc::new(RwLock::new(None)),
             bed_timing_active: Arc::new(AtomicBool::new(false)),
             skip_click_sent: Arc::new(AtomicBool::new(false)),
             escrow_seen: Arc::new(AtomicBool::new(false)),
@@ -4153,6 +4179,10 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // Send chat message to Minecraft
             info!("Sending chat message: {}", message);
             if message.starts_with('/') {
+                if is_viewauction_command(message) {
+                    // Arm the Idle auto-buy for the view this opens.
+                    *state.manual_viewauction_at.write() = Some(std::time::Instant::now());
+                }
                 send_chat_command(bot, message);
             } else {
                 bot.write_chat_packet(message);
@@ -4380,16 +4410,12 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             *state.bazaar_is_buy_order.write() = true;
             *state.bazaar_step.write() = BazaarStep::Initial;
 
-            // Use itemTag when available (skips search results page), else title-case itemName
-            let search_term = item_tag
-                .as_ref()
-                .map(|s| s.as_str())
-                .unwrap_or_else(|| item_name.as_str());
-            let cmd = if item_tag.is_some() {
-                format!("/bz {}", search_term)
-            } else {
-                format!("/bz {}", crate::utils::to_title_case(search_term))
-            };
+            // Use itemTag when available (skips search results page), else the
+            // title-cased itemName without colour codes.
+            let cmd = format!(
+                "/bz {}",
+                crate::utils::bazaar_search_term(item_name, item_tag.as_deref())
+            );
             info!("Sending bazaar buy order command: {}", cmd);
             send_chat_command(bot, &cmd);
             *state.bot_state.write() = BotState::Bazaar;
@@ -4414,16 +4440,12 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             *state.bazaar_is_buy_order.write() = false;
             *state.bazaar_step.write() = BazaarStep::Initial;
 
-            // Use itemTag when available, else title-case itemName
-            let search_term = item_tag
-                .as_ref()
-                .map(|s| s.as_str())
-                .unwrap_or_else(|| item_name.as_str());
-            let cmd = if item_tag.is_some() {
-                format!("/bz {}", search_term)
-            } else {
-                format!("/bz {}", crate::utils::to_title_case(search_term))
-            };
+            // Use itemTag when available, else the title-cased itemName without
+            // colour codes.
+            let cmd = format!(
+                "/bz {}",
+                crate::utils::bazaar_search_term(item_name, item_tag.as_deref())
+            );
             info!("Sending bazaar sell order command: {}", cmd);
             send_chat_command(bot, &cmd);
             *state.bot_state.write() = BotState::Bazaar;
@@ -4662,15 +4684,35 @@ async fn handle_window_interaction(
 
     let mut bot_state = *state.bot_state.read();
 
-    // Auto-buy: if a BIN Auction View opens while the bot is idle — e.g. the
-    // operator manually ran `/viewauction <uuid>` from the panel chat — promote to
-    // Purchasing so the standard buy flow below runs on it. Gated to Idle/GracePeriod
-    // so it never hijacks windows opened for claiming sold/purchased items (those run
-    // in ClaimingSold/ClaimingPurchased) or any other active workflow.
-    if matches!(bot_state, BotState::Idle | BotState::GracePeriod)
-        && (window_title.contains("BIN Auction View") || window_title.contains("Auction View"))
+    // Auto-buy: if a BIN Auction View opens while the bot is idle right after the
+    // operator ran `/viewauction <uuid>` by hand (panel, console, COFL execute),
+    // promote to Purchasing so the standard buy flow below runs on it.
+    //
+    // Being Idle is not enough on its own. On 2026-12-01 a claim clicked an
+    // expired auction, COFL's countdown dropped the bot to Idle 52 ms later, and
+    // the claim's own auction view opened while Idle and was "bought": slot 31
+    // collected the item, and the skip pre-click went to a confirm window that
+    // never opened. A 30-day Watchdog ban followed. So the view must follow a
+    // hand-sent `/viewauction`, and the arm is used up by the first view.
+    let is_auction_view =
+        window_title.contains("BIN Auction View") || window_title.contains("Auction View");
+    let manual_view = is_auction_view
+        && matches!(bot_state, BotState::Idle | BotState::GracePeriod)
         && !is_my_auctions_window_title(window_title)
+        && manual_viewauction_armed(
+            state.manual_viewauction_at.write().take(),
+            std::time::Instant::now(),
+        );
+    if is_auction_view
+        && matches!(bot_state, BotState::Idle | BotState::GracePeriod)
+        && !manual_view
     {
+        warn!(
+            "[AH] '{}' (window {}) opened while {:?} without a /viewauction asking for it, leaving it alone",
+            window_title, window_id, bot_state
+        );
+    }
+    if manual_view {
         info!(
             "[AH] Auto-buy: '{}' opened while {:?} — running buy flow on manually-opened auction",
             window_title, bot_state
@@ -5061,18 +5103,15 @@ async fn handle_window_interaction(
                         // Buy click on the confirmed window/slot 31.
                         send_raw_click(bot, window_id, 31);
 
-                        if state.skip {
-                            // Same-burst click-ahead (gold_nugget present ⇒ the buy
-                            // click opens the confirm window). Lands an RTT early when
-                            // the server opens the window in time; otherwise the
-                            // Confirm Purchase handler clicks on window-open.
-                            let next_wid = next_container_id(window_id);
-                            info!("[AH] Skip: pre-clicking confirm slot 11 on window {} (same burst, fallback)", next_wid);
-                            let pre_clicked = send_raw_click(bot, next_wid, 11);
-                            state.skip_click_sent.store(pre_clicked, Ordering::Relaxed);
-                        } else {
-                            info!("[AH] gold_nugget confirmed — buy click sent (fallback)");
-                        }
+                        // No skip pre-click on this path. A gold_nugget in slot 31
+                        // does not promise a confirm window: on your own auction it
+                        // is "Collect", which closes the view instead, and a sold-out
+                        // auction closes it too. The pre-click then lands in a
+                        // container that never existed, the click that preceded the
+                        // 2026-12-01 Watchdog ban. The Confirm Purchase handler
+                        // clicks slot 11 once the window really opens.
+                        state.skip_click_sent.store(false, Ordering::Relaxed);
+                        info!("[AH] gold_nugget confirmed — buy click sent (fallback)");
                     }
                 } else if !slot_31_kind.contains("air") {
                     // ---- Non-buyable auction ----
@@ -8542,18 +8581,34 @@ async fn click_window_slot(
     send_raw_click(bot, window_id, slot);
 }
 
+/// Apply the vanilla chat-box rules to an outgoing command, logging when that
+/// changed it: the caller handed over text a real client cannot send, which
+/// Hypixel answers with an "Illegal characters in chat" kick.
+fn vanilla_command(content: &str) -> String {
+    let clean = crate::utils::vanilla_chat_text(content);
+    if clean != content {
+        warn!(
+            "[Chat] Rewrote {:?} to {:?}: a vanilla client cannot send that text",
+            content, clean
+        );
+    }
+    clean
+}
+
 /// Send a chat command via `write_packet(ServerboundChatCommand)`, which uses
 /// the ECS trigger/observer path.  This is fine for non-critical commands.
 ///
 /// `content` should include the leading `/` (e.g. `"/viewauction <uuid>"`).
 /// The function strips it before putting the command string into the packet.
+/// Text a vanilla client cannot send (`§`, control characters) is removed first.
 fn send_chat_command(bot: &Client, content: &str) {
+    let content = vanilla_command(content);
     let command = content.strip_prefix('/').unwrap_or_else(|| {
         debug!(
             "send_chat_command called without leading '/' — sending as-is: {}",
             content
         );
-        content
+        content.as_str()
     });
     // azalea drops a game packet outside game state and logs it under its own
     // (muted) target. Say so here: the caller believes the command went out.
@@ -8674,12 +8729,13 @@ fn send_ping_request(bot: &Client) {
 }
 
 fn send_raw_chat_command(bot: &Client, content: &str) {
+    let content = vanilla_command(content);
     let command = content.strip_prefix('/').unwrap_or_else(|| {
         debug!(
             "send_raw_chat_command called without leading '/' — sending as-is: {}",
             content
         );
-        content
+        content.as_str()
     });
     let cmd_packet = ServerboundChatCommand {
         command: command.to_string(),
@@ -10313,6 +10369,34 @@ mod tests {
         assert_eq!(super::next_container_id(100), 1);
         // Defensive: anything above 100 also restarts at 1.
         assert_eq!(super::next_container_id(255), 1);
+    }
+
+    #[test]
+    fn only_a_hand_sent_viewauction_arms_the_idle_auto_buy() {
+        use super::is_viewauction_command as is_view;
+        assert!(is_view("/viewauction fbec42c4675540d589ee28345f6cb515"));
+        assert!(is_view("/ViewAuction fbec42c4675540d589ee28345f6cb515"));
+        assert!(is_view("  /viewauction abc"));
+        assert!(!is_view("/viewauction"));
+        assert!(!is_view("/ah"));
+        assert!(!is_view("/viewauctions abc"));
+        assert!(!is_view("/tip SuburbanCelery smash"));
+        assert!(!is_view("/bz §cred Gift"));
+    }
+
+    /// Live 2026-12-01 05:44:37: a claim's own expired-auction view opened while
+    /// Idle with no `/viewauction` behind it and was run through the buy flow.
+    #[test]
+    fn idle_auction_view_needs_a_recent_viewauction() {
+        use super::{manual_viewauction_armed as armed, MANUAL_VIEWAUCTION_TTL};
+        let now = std::time::Instant::now();
+        assert!(!armed(None, now), "nothing armed: a claim or stray view");
+        assert!(armed(Some(now), now));
+        assert!(armed(Some(now - MANUAL_VIEWAUCTION_TTL), now));
+        assert!(!armed(
+            Some(now - MANUAL_VIEWAUCTION_TTL - std::time::Duration::from_millis(1)),
+            now
+        ));
     }
 
     /// Live 2026-11-16 02:03:22: the third bed click on window 9 opened
