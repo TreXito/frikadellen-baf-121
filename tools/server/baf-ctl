@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# Control commands for the Frikadellen BAF bot (screen session "baf").
+# Installed as symlinks: baf, bafstart, bafstop, bafrestart, bafstatus,
+# baflog, bafupdate, bafhelp, profit. Each behaves by the name it is called as.
+
+BAF_DIR="${BAF_DIR:-/root/baffing}"          # git repo, used only for building
+BUILD_BIN="$BAF_DIR/target/release/frikadellen_baf"
+REL_DIR="${BAF_RUN_DIR:-/root/baf}"           # where the bot runs: binary + config + stats + logs
+BIN="./frikadellen_baf"
+SESSION="baf"
+LOG="$REL_DIR/logs/latest.log"
+
+c_g=$'\e[32m'; c_r=$'\e[31m'; c_y=$'\e[33m'; c_b=$'\e[1m'; c_0=$'\e[0m'
+
+bot_pids()    { pgrep -x frikadellen_baf; }
+is_running()  { bot_pids >/dev/null; }
+sessions()    { screen -ls 2>/dev/null | grep -oE '[0-9]+\.'"$SESSION"'\b'; }
+# The screen session that actually runs the bot ("<pid>.baf"), found through the
+# bot's parent process. Several sessions can be called "baf" (e.g. one where you
+# opened a shell or Claude in a second window), so never address them by name.
+bot_session() {
+    local pid ppid
+    pid=$(bot_pids | head -1); [ -n "$pid" ] || return 1
+    ppid=$(ps -o ppid= -p "$pid" | tr -d ' ')
+    screen -ls 2>/dev/null | grep -oE "\b$ppid\.[^[:space:]]+" | head -1
+}
+
+start_bot() {
+    if is_running; then
+        echo "${c_y}Bot is already running (PID $(bot_pids | tr '\n' ' ')).${c_0} Use 'baf' to open it or 'bafrestart'."
+        return 1
+    fi
+    [ -x "$REL_DIR/frikadellen_baf" ] || { echo "${c_r}No binary at $REL_DIR/frikadellen_baf. Build first (bafupdate).${c_0}"; return 1; }
+    if has_service; then
+        # systemd runs it (screen session "baf", nice -5) and brings it back
+        # after a crash or a reboot; see /etc/systemd/system/baf.service.
+        systemctl reset-failed baf 2>/dev/null
+        systemctl start baf
+    else
+        # No screen -L logging: the console can echo secrets (webhook URL) you type into prompts.
+        # The bot writes its own log to logs/latest.log.
+        # nice -5: the bot wins the CPU over builds and other tasks (less reaction-time jitter).
+        (cd "$REL_DIR" && screen -dmS "$SESSION" nice -n -5 "$BIN")
+    fi
+    sleep 2
+    if is_running; then
+        echo "${c_g}Bot started${c_0} in screen '$SESSION' (PID $(bot_pids | tr '\n' ' '))."
+    else
+        echo "${c_r}Bot exited right after starting.${c_0} Last log lines:"; tail -20 "$LOG" 2>/dev/null
+        return 1
+    fi
+}
+
+has_service() { [ -f /etc/systemd/system/baf.service ]; }
+
+# Stop through systemd when it runs the bot: a bot stopped behind systemd's back
+# would be restarted 30 s later (Restart=always). systemctl stop calls
+# `baf-ctl stop-direct` (stop_bot below) as its ExecStop.
+stop_any() {
+    if has_service && systemctl is-active --quiet baf; then
+        systemctl stop baf
+        if is_running; then
+            echo "${c_r}Bot is still running${c_0} (PID $(bot_pids | tr '\n' ' '))."; return 1
+        fi
+        echo "${c_g}Bot stopped.${c_0} (It starts again at the next boot; 'systemctl disable baf' turns that off.)"
+    else
+        stop_bot
+    fi
+}
+
+stop_bot() {
+    if ! is_running; then
+        echo "Bot is not running."; return 0
+    fi
+    # SIGINT straight to the bot process = the same clean shutdown as Ctrl+C in its
+    # console (saves session time and profit). It does not depend on which screen
+    # window is showing, and no screen is closed: the bot's window closes by itself
+    # when the bot exits; other windows (your shell, Claude) are left alone.
+    local pids; pids=$(bot_pids | tr '\n' ' ')
+    kill -INT $pids 2>/dev/null
+    for _ in $(seq 1 30); do is_running || break; sleep 1; done
+    if is_running; then
+        echo "${c_y}No exit after 30 s — sending SIGTERM${c_0}"
+        kill -TERM $(bot_pids) 2>/dev/null
+        for _ in $(seq 1 10); do is_running || break; sleep 1; done
+    fi
+    if is_running; then
+        echo "${c_r}Bot is still running${c_0} (PID $(bot_pids | tr '\n' ' ')). Force it with: kill -9 $(bot_pids | tr '\n' ' ')"
+        return 1
+    fi
+    echo "${c_g}Bot stopped.${c_0}"
+}
+
+# Panel allow-list (/etc/baf-panel-allow, read by baf-panel-firewall).
+ALLOW_FILE=/etc/baf-panel-allow
+panel_allow() {
+    local ip="$1" note="${2:-added $(date -u +%F)}"
+    if ! echo "$ip" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$'; then
+        echo "${c_r}Not an IPv4 address: '$ip'${c_0}"; return 1
+    fi
+    if grep -qE "^[[:space:]]*${ip//./\\.}([[:space:]]|$)" "$ALLOW_FILE" 2>/dev/null; then
+        echo "$ip is already allowed."
+    else
+        echo "$ip   # $note" >> "$ALLOW_FILE"
+        echo "${c_g}Allowed $ip${c_0} for the web panel."
+    fi
+    systemctl restart baf-panel-firewall
+}
+panel_list() {
+    echo "${c_b}IPs allowed to open the panel${c_0} ($ALLOW_FILE):"
+    grep -vE '^[[:space:]]*(#|$)' "$ALLOW_FILE" 2>/dev/null | sed 's/^/  /'
+    local me; me=$(echo "$SSH_CONNECTION" | awk '{print $1}')
+    [ -n "$me" ] && echo "You are connected from: $me"
+    echo "Remove one: edit $ALLOW_FILE, then: systemctl restart baf-panel-firewall"
+}
+
+# Type a line into the bot's console (e.g. a /cofl command) without attaching.
+send_cmd() {
+    local s; s=$(bot_session) || { echo "${c_r}Bot is not running.${c_0}"; return 1; }
+    screen -S "$s" -p 0 -X stuff "$*"$'\r' && echo "Sent to bot console: $*"
+}
+
+fmt_coins() {  # 1234567 -> 1.23M
+    awk -v n="$1" 'BEGIN{a=(n<0)?-n:n; s=(n<0)?"-":"";
+        if(a>=1e9)printf "%s%.2fB",s,a/1e9; else if(a>=1e6)printf "%s%.2fM",s,a/1e6;
+        else if(a>=1e3)printf "%s%.1fk",s,a/1e3; else printf "%s%d",s,a}'
+}
+
+show_profit() {
+    local pf="$REL_DIR/profit_stats.json" sf="$REL_DIR/session_times.json" ff="$REL_DIR/flip_tracker.json"
+    [ -f "$pf" ] || { echo "No profit_stats.json yet (bot hasn't saved stats)."; return 1; }
+    local state="${c_r}stopped${c_0}"; is_running && state="${c_g}running${c_0}"
+    echo "${c_b}BAF profit${c_0}  (bot: $state)"
+    for acc in $(jq -r 'keys[]' "$pf"); do
+        local ah bz secs saved total h m
+        ah=$(jq -r --arg a "$acc" '.[$a].ah_total // 0' "$pf")
+        bz=$(jq -r --arg a "$acc" '.[$a].bz_total // 0' "$pf")
+        saved=$(jq -r --arg a "$acc" '.[$a].saved_at // 0' "$pf")
+        secs=$(jq -r --arg a "$acc" '.[$a].secs // 0' "$sf" 2>/dev/null || echo 0)
+        total=$((ah + bz)); h=$((secs / 3600)); m=$((secs % 3600 / 60))
+        echo "  ${c_b}$acc${c_0}"
+        echo "    AH profit:     $(fmt_coins "$ah")"
+        echo "    Bazaar profit: $(fmt_coins "$bz")"
+        echo "    Total:         ${c_b}$(fmt_coins "$total")${c_0}  over ${h}h ${m}m"
+        if [ "$secs" -ge 3600 ]; then
+            echo "    Per hour:      $(fmt_coins $((total * 3600 / secs)))/h"
+        fi
+        if [ -f "$ff" ]; then
+            echo "    Open flips:    $(jq -r --arg a "$acc" '(.[$a] // {}) | length' "$ff") (bought, not sold yet)"
+        fi
+        echo "    Last saved:    $(date -d "@$saved" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
+    done
+    echo "  Note: this is the current session. The bot resets it to 0 if it was offline >5 min."
+}
+
+show_status() {
+    if is_running; then
+        local pid; pid=$(bot_pids | head -1)
+        echo "${c_g}Bot running${c_0}  PID $pid, up $(ps -o etime= -p "$pid" | tr -d ' '), RAM $(ps -o rss= -p "$pid" | awk '{printf "%.0f MB",$1/1024}')"
+        [ "$(bot_pids | wc -l)" -gt 1 ] && echo "${c_r}WARNING: $(bot_pids | wc -l) bot processes running. Run bafstop, then bafstart.${c_0}"
+    else
+        echo "${c_r}Bot not running.${c_0} Start it with: baf"
+    fi
+    echo "Screens: $(sessions | tr '\n' ' ')"
+    echo "--- last 10 log lines ---"
+    tail -10 "$LOG" 2>/dev/null | cut -c1-200
+}
+
+CMD="$(basename "$0")"
+# Internal: ExecStop of baf.service. Stops the bot process directly.
+if [ "$CMD" = baf-ctl ] && [ "$1" = stop-direct ]; then
+    stop_bot; exit $?
+fi
+# "baf stop", "baf restart", "baf profit", ... map onto the bafstop/bafrestart/profit names.
+if [ "$CMD" = baf ] && [ -n "$1" ]; then
+    case "$1" in
+        profit)                   CMD=profit ;;
+        open|attach|console)      CMD=baf ;;
+        start|stop|restart|status|log|update|help|cmd|allow|allowme|allowed) CMD="baf$1" ;;
+        *) echo "${c_r}Unknown command: baf $1${c_0}"; CMD=bafhelp ;;
+    esac
+    shift
+fi
+
+case "$CMD" in
+    baf)
+        is_running || start_bot || exit 1
+        echo "Opening console. Detach with Ctrl+A then D (Ctrl+C stops the bot)."
+        echo "Don't open other windows (Ctrl+A C) in this screen; use a separate SSH window for other work."
+        sleep 1
+        # -p 0: the bot's own window, even if someone opened more windows in it.
+        exec screen -r "$(bot_session)" -p 0
+        ;;
+    bafcmd)     send_cmd "$@" ;;
+    bafallow)   panel_allow "$1" "${2:-added $(date -u +%F)}" ;;
+    bafallowme)
+        me=$(echo "$SSH_CONNECTION" | awk '{print $1}')
+        [ -n "$me" ] || { echo "${c_r}Can't tell your IP: run this from an SSH login on your Wi-Fi.${c_0}"; exit 1; }
+        panel_allow "$me" "added by allowme $(date -u +%F)" ;;
+    bafallowed) panel_list ;;
+    bafstart)   start_bot ;;
+    bafstop)    stop_any ;;
+    bafrestart) stop_any && start_bot ;;
+    bafstatus)  show_status ;;
+    baflog)     echo "Following $LOG (Ctrl+C exits, bot keeps running)"; exec tail -n 50 -F "$LOG" ;;
+    profit)     show_profit ;;
+    bafupdate)
+        set -e
+        . "$HOME/.cargo/env"
+        cd "$BAF_DIR"
+        # Rebase our own commits (branch local-tweaks) onto the latest upstream work in
+        # cleanup-review-items. --autostash also keeps uncommitted edits. On a conflict
+        # it stops here and nothing is installed. Afterwards, publish with:
+        #   git push --force-with-lease origin local-tweaks
+        git pull --rebase --autostash origin cleanup-review-items
+        git status --short
+        # Lowest CPU/IO priority so a build never slows a running bot.
+        nice -n 19 ionice -c3 cargo build --release
+        set +e
+        echo "Build done. Installing new binary into $REL_DIR ..."
+        was_running=0; is_running && was_running=1
+        stop_any || exit 1
+        cp -p "$REL_DIR/frikadellen_baf" "$REL_DIR/frikadellen_baf.prev" 2>/dev/null
+        cp -p "$BUILD_BIN" "$REL_DIR/frikadellen_baf" || { echo "${c_r}Copy failed.${c_0}"; exit 1; }
+        echo "Installed. Previous binary kept as $REL_DIR/frikadellen_baf.prev"
+        if [ "$was_running" = 1 ]; then start_bot; else echo "Bot was not running; start it with: baf"; fi
+        ;;
+    bafhelp|baf-ctl|*)
+        cat <<EOF
+${c_b}BAF commands${c_0}  (both forms work: "baf stop" = "bafstop")
+  baf                 start the bot if needed and open its console (detach: Ctrl+A then D)
+  baf start           start the bot in the background            (bafstart)
+  baf stop            stop the bot cleanly                       (bafstop)
+  baf restart         stop + start                               (bafrestart)
+  baf status          running? uptime, RAM, last log lines       (bafstatus)
+  baf log             follow the live log, Ctrl+C exits          (baflog)
+  baf profit          AH / Bazaar profit for this session        (profit)
+  baf update          git pull + build, install into ~/baf, restart if running  (bafupdate)
+  baf cmd <text>      type a line into the bot console, e.g.  baf cmd /cofl set minProfit 3500000
+  baf allowme         let the network you're SSH'd in from open the web panel
+  baf allow <ip>      allow another IP (e.g. a second Wi-Fi) to open the panel
+  baf allowed         list the IPs that may open the panel
+  baf help            this list                                  (bafhelp)
+EOF
+        ;;
+esac

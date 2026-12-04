@@ -1,0 +1,29 @@
+#!/bin/sh
+# Web panel (tcp/8080): allow only the IPs listed in /etc/baf-panel-allow
+# (one IPv4 address or CIDR per line, # comments allowed), drop everyone else.
+# All devices on one home Wi-Fi share the router's public IP, so one line per
+# network is enough. Add the IP you are connected from with:  baf allowme
+# Apply changes with:  systemctl restart baf-panel-firewall
+ALLOW_FILE=/etc/baf-panel-allow
+PORT=8080
+CHAIN=BAF_PANEL
+
+# Remove our jump and chain, plus the rules of the old one-IP version.
+while iptables -D INPUT -p tcp --dport $PORT -j $CHAIN 2>/dev/null; do :; done
+iptables -F $CHAIN 2>/dev/null
+iptables -X $CHAIN 2>/dev/null
+iptables -S INPUT | grep -- "--dport $PORT" | sed 's/^-A INPUT //' | while read -r rule; do
+    # shellcheck disable=SC2086
+    iptables -D INPUT $rule 2>/dev/null
+done
+[ "$1" = stop ] && exit 0
+
+iptables -N $CHAIN
+iptables -A $CHAIN -i lo -j ACCEPT
+if [ -f "$ALLOW_FILE" ]; then
+    grep -vE '^[[:space:]]*(#|$)' "$ALLOW_FILE" | awk '{print $1}' | while read -r ip; do
+        iptables -A $CHAIN -s "$ip" -j ACCEPT || echo "baf-panel-firewall: skipped invalid entry '$ip'" >&2
+    done
+fi
+iptables -A $CHAIN -j DROP
+iptables -I INPUT 1 -p tcp --dport $PORT -j $CHAIN

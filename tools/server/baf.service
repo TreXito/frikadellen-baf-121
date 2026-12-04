@@ -1,0 +1,27 @@
+[Unit]
+Description=Frikadellen BAF bot + web panel (screen session "baf")
+# Panel firewall first, so port 8080 is never open to everyone, even briefly.
+After=network-online.target baf-panel-firewall.service
+Wants=network-online.target baf-panel-firewall.service
+# A build that keeps crashing stops after 5 tries in 10 minutes instead of
+# logging in and out forever.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/root/baf
+Environment=HOME=/root TERM=xterm-256color
+# -D -m: screen stays in the foreground for systemd but the console is still
+# reachable with `baf` / `screen -r baf`.
+ExecStart=/usr/bin/screen -DmS baf /usr/bin/nice -n -5 /root/baf/frikadellen_baf
+# Clean shutdown (SIGINT to the bot = Ctrl+C: saves session time and profit).
+ExecStop=/usr/local/bin/baf-ctl stop-direct
+TimeoutStopSec=60
+# Back up 30 s after a crash. `baf stop` / `systemctl stop baf` keep it stopped.
+# Rest breaks re-exec the same process, so they are not seen as exits.
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

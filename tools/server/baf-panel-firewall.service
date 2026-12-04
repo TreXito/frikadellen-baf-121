@@ -1,0 +1,13 @@
+[Unit]
+Description=Restrict BAF web panel (tcp/8080) to the owner's IP
+After=network-pre.target
+Before=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/baf-panel-firewall
+ExecStop=/usr/local/sbin/baf-panel-firewall stop
+
+[Install]
+WantedBy=multi-user.target
