@@ -8,6 +8,7 @@ use std::{
         Arc, LazyLock, OnceLock,
         atomic::{self, AtomicBool},
     },
+    task::{Context, Poll, Wake, Waker},
 };
 
 use azalea_crypto::Aes128CfbEnc;
@@ -27,7 +28,10 @@ use thiserror::Error;
 use tokio::{
     io::AsyncWriteExt,
     net::tcp::OwnedWriteHalf,
-    sync::mpsc::{self},
+    sync::{
+        Notify,
+        mpsc::{self},
+    },
 };
 use tracing::{debug, error, info, trace, warn};
 
@@ -106,6 +110,57 @@ fn report_undecodable(
     }
 }
 
+/// Wakes the schedule loop the moment the server socket has bytes to read.
+///
+/// Packets are only read inside [`read_packets`], once per frame, so without
+/// this a packet that lands just after a frame waits for the frame timer.
+/// When this resource is present, `read_packets` registers [`Self::waker`] on
+/// the socket after draining it, and the schedule loop starts the next frame
+/// as soon as it fires instead of when its timer runs out.
+#[derive(Resource, Clone)]
+pub struct PacketWake {
+    notify: Arc<Notify>,
+    waker: Waker,
+}
+
+struct NotifyWaker(Arc<Notify>);
+impl Wake for NotifyWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+impl PacketWake {
+    pub fn new(notify: Arc<Notify>) -> Self {
+        let waker = Waker::from(Arc::new(NotifyWaker(notify.clone())));
+        Self { notify, waker }
+    }
+
+    /// The notifier the schedule loop waits on.
+    pub fn notify(&self) -> &Arc<Notify> {
+        &self.notify
+    }
+}
+
+/// Called right after each clientbound game packet is handled, inside the same
+/// [`read_packets`] pass.
+///
+/// By then the packet's handler has run and every observer it triggered has
+/// finished, so the world already reflects the packet. It is the earliest point
+/// a bot can act on a packet: a system, an `Event::Packet` handler or a task
+/// that takes the ECS lock all wait for the rest of the frame first.
+///
+/// The hook runs with the world borrowed mutably, so it must not try to lock
+/// the ECS (`Client` methods do) and should stay short.
+#[derive(Resource, Clone)]
+pub struct GamePacketHook(pub Arc<GamePacketHookFn>);
+
+/// The function behind a [`GamePacketHook`].
+pub type GamePacketHookFn = dyn Fn(&mut World, Entity, &ClientboundGamePacket) + Send + Sync;
+
 pub struct ConnectionPlugin;
 impl Plugin for ConnectionPlugin {
     fn build(&self, app: &mut App) {
@@ -136,6 +191,9 @@ pub fn read_packets(ecs: &mut World) {
     }
 
     let mut queued_packet_events = QueuedPacketEvents::default();
+    let packet_waker = ecs
+        .get_resource::<PacketWake>()
+        .map(|packet_wake| packet_wake.waker.clone());
 
     // handle injected packets, see the comment on
     // RawConnection::injected_clientbound_packets for more info
@@ -200,7 +258,16 @@ pub fn read_packets(ecs: &mut World) {
                     }
                 }
                 Ok(None) => {
-                    // no packets available
+                    // no packets available. Ask the socket to wake the schedule
+                    // loop when the next ones arrive, so they are handled then
+                    // instead of on the next frame tick.
+                    if let Some(waker) = &packet_waker
+                        && let Some(net_conn) = conn.net_conn()
+                        && net_conn.register_read_waker(waker)
+                    {
+                        // bytes landed between the drain and the registration
+                        waker.wake_by_ref();
+                    }
                     break;
                 }
                 Err(err) => {
@@ -293,6 +360,14 @@ impl RawConnection {
         writer: RawWriteConnection,
         state: ConnectionProtocol,
     ) -> Self {
+        // Patched by frikadellen-baf: `Connection::new` turns Nagle off, but
+        // `Connection::new_with_proxy` never did, so through a SOCKS5 proxy a
+        // click written right after another small packet sat in the kernel
+        // until the first one was acked. Set it here for both paths.
+        if let Err(e) = reader.read_stream.as_ref().set_nodelay(true) {
+            warn!("Could not enable TCP_NODELAY on the server connection: {e}");
+        }
+
         let task_pool = IoTaskPool::get();
 
         let (network_packet_writer_tx, network_packet_writer_rx) =
@@ -380,6 +455,12 @@ pub fn handle_raw_packet(
                 tap(true, Some(state), packet.name(), raw_packet);
             }
             game::process_packet(ecs, entity, packet.as_ref());
+            if let Some(hook) = ecs
+                .get_resource::<GamePacketHook>()
+                .map(|hook| hook.0.clone())
+            {
+                hook(ecs, entity, packet.as_ref());
+            }
             queued_packet_events
                 .game
                 .push(ReceiveGamePacketEvent { entity, packet });
@@ -453,6 +534,21 @@ impl NetworkConnection {
         self.network_packet_writer_tx
             .send(network_packet.into_boxed_slice())?;
         Ok(())
+    }
+
+    /// Register `waker` to be woken when the socket has bytes to read.
+    ///
+    /// Returns `true` when the socket is already readable (or closed), in
+    /// which case the waker is not stored and the caller must not wait.
+    ///
+    /// Call it only after [`RawReadConnection::try_read`] returned no packet:
+    /// every read replaces the socket's registered read waker.
+    pub fn register_read_waker(&self, waker: &Waker) -> bool {
+        let mut cx = Context::from_waker(waker);
+        matches!(
+            self.reader.read_stream.as_ref().poll_read_ready(&mut cx),
+            Poll::Ready(_)
+        )
     }
 
     /// Makes sure packets get sent and returns Some(()) if the connection has

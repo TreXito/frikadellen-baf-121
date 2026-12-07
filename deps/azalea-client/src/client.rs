@@ -19,14 +19,17 @@ use bevy_ecs::{
     schedule::{InternedScheduleLabel, LogLevel, ScheduleBuildSettings},
 };
 use parking_lot::RwLock;
-use tokio::{sync::oneshot, time};
+use tokio::{
+    sync::{Notify, oneshot},
+    time,
+};
 use tracing::{info, warn};
 
 use crate::{
     attack,
     block_update::QueuedServerBlockUpdates,
     chunks::ChunkBatchInfo,
-    connection::RawConnection,
+    connection::{PacketWake, RawConnection},
     cookies::ServerCookies,
     interact::BlockStatePredictionHandler,
     inventory::ClickPrediction,
@@ -181,15 +184,30 @@ async fn run_schedule_loop(
     // minecraft runs at 20 tps
     const GAME_TICK_DURATION_TARGET: Duration = Duration::from_micros(1_000_000 / 20);
 
+    // Patched by frikadellen-baf: the frame timer is only the fallback. Once a
+    // frame has drained the sockets, `read_packets` registers this notifier on
+    // them, so a packet that arrives mid-sleep starts the next frame right away
+    // instead of waiting out the timer (which tokio rounds up to whole ms).
+    let packet_wake = Arc::new(Notify::new());
+    ecs.write()
+        .insert_resource(PacketWake::new(packet_wake.clone()));
+
     loop {
-        // sleep until the next update if necessary
+        // sleep until the next update if necessary, or until a packet arrives
         let now = Instant::now();
         if let Some(last_update) = last_update {
             let elapsed = now.duration_since(last_update);
             if elapsed < UPDATE_DURATION_TARGET {
-                time::sleep(UPDATE_DURATION_TARGET - elapsed).await;
+                tokio::select! {
+                    biased;
+                    () = packet_wake.notified() => {}
+                    () = time::sleep(UPDATE_DURATION_TARGET - elapsed) => {}
+                }
             }
         }
+        // the timestamp is taken after the wait so a packet wake does not pull
+        // the next timer frame forward
+        let now = Instant::now();
         last_update = Some(now);
 
         let mut ecs = ecs.write();
