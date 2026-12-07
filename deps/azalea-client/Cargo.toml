@@ -39,7 +39,7 @@ regex = "1.12.4"
 reqwest = { version = "0.13.4", default-features = false, features = ["socks"], optional = true }
 simdnbt = "0.10.0"
 thiserror = "2.0.18"
-tokio = { version = "1.52.3", features = ["sync"] }
+tokio = { version = "1.52.3", features = ["sync", "macros", "time", "net"] }
 tracing = "0.1.44"
 uuid = "1.23.4"
 

@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use azalea::app::PluginGroup;
 use azalea::prelude::*;
 use azalea_client::client_chat::ChatPacket;
+use azalea_client::connection::{GamePacketHook, RawConnection};
 use azalea_client::inventory::{MenuOpenedEvent, SetContainerContentEvent};
 use azalea_inventory::operations::ClickType;
 use azalea_protocol::packets::game::{
@@ -14,7 +15,7 @@ use bevy_app::AppExit;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -357,23 +358,22 @@ struct PacketAcceleratorBridge {
     slot_data_notify: Arc<tokio::sync::Notify>,
 }
 
-/// Bevy Plugin that registers ECS-level observers for instant packet detection.
+/// Bevy Plugin that registers ECS-level observers for instant packet detection,
+/// and the packet hook that sends the buy click inside the frame.
 pub struct PacketAcceleratorPlugin {
     bridge: PacketAcceleratorBridge,
+    state: BotClientState,
 }
 
 impl PacketAcceleratorPlugin {
-    fn new(
-        window_open_notify: Arc<tokio::sync::Notify>,
-        window_open_info: Arc<RwLock<Option<WindowOpenInfo>>>,
-        slot_data_notify: Arc<tokio::sync::Notify>,
-    ) -> Self {
+    fn new(state: BotClientState) -> Self {
         Self {
             bridge: PacketAcceleratorBridge {
-                window_open_notify,
-                window_open_info,
-                slot_data_notify,
+                window_open_notify: state.window_open_notify.clone(),
+                window_open_info: state.window_open_info.clone(),
+                slot_data_notify: state.slot_data_notify.clone(),
             },
+            state,
         }
     }
 }
@@ -383,6 +383,175 @@ impl bevy_app::Plugin for PacketAcceleratorPlugin {
         app.insert_resource(self.bridge.clone());
         app.add_observer(on_menu_opened);
         app.add_observer(on_container_set_content);
+        let state = self.state.clone();
+        app.insert_resource(GamePacketHook(Arc::new(
+            move |ecs: &mut bevy_ecs::world::World,
+                  entity: bevy_ecs::entity::Entity,
+                  packet: &ClientboundGamePacket| {
+                instant_buy_on_packet(&state, ecs, entity, packet)
+            },
+        )));
+    }
+}
+
+/// [`BotClientState::instant_buy`]: no purchase armed.
+const INSTANT_BUY_OFF: i32 = -1;
+/// [`BotClientState::instant_buy`]: `/viewauction` sent, the view has not opened.
+const INSTANT_BUY_AWAIT_VIEW: i32 = 0;
+
+/// What the in-frame buy click does with one packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstantBuyStep {
+    /// Not ours, or nothing decided yet.
+    Ignore,
+    /// The auction view opened: wait for slot 31 in this container.
+    AwaitSlot(i32),
+    /// Slot 31 of the view may have changed: read it.
+    ReadSlot(u8),
+    /// Not a BIN view we asked for, or it went away: leave it to the handlers.
+    Disarm,
+}
+
+/// Decide what one packet means for an armed in-frame buy. `stage` is
+/// [`BotClientState::instant_buy`]; `view_title` turns an OpenScreen title into
+/// the parsed window title, and is only called for an OpenScreen.
+fn instant_buy_step(
+    stage: i32,
+    packet: &ClientboundGamePacket,
+    view_title: impl FnOnce(&azalea_chat::FormattedText) -> String,
+) -> InstantBuyStep {
+    if stage == INSTANT_BUY_OFF {
+        return InstantBuyStep::Ignore;
+    }
+    match packet {
+        // The first window after /viewauction decides, like the fast path.
+        ClientboundGamePacket::OpenScreen(open) => {
+            if stage == INSTANT_BUY_AWAIT_VIEW
+                && (1..=u8::MAX as i32).contains(&open.container_id)
+                && view_title(&open.title).contains("Auction View")
+            {
+                InstantBuyStep::AwaitSlot(open.container_id)
+            } else {
+                InstantBuyStep::Disarm
+            }
+        }
+        ClientboundGamePacket::ContainerSetContent(p) if stage > 0 && p.container_id == stage => {
+            InstantBuyStep::ReadSlot(stage as u8)
+        }
+        ClientboundGamePacket::ContainerSetSlot(p)
+            if stage > 0 && p.container_id == stage && p.slot == 31 =>
+        {
+            InstantBuyStep::ReadSlot(stage as u8)
+        }
+        ClientboundGamePacket::ContainerClose(_) if stage > 0 => InstantBuyStep::Disarm,
+        _ => InstantBuyStep::Ignore,
+    }
+}
+
+/// Send the buy click from inside the frame that delivers the BIN view's slot 31.
+///
+/// Runs from azalea's [`GamePacketHook`], right after each game packet is
+/// handled and with the world already updated. The tokio fast path that used to
+/// do this woke on the observer's notify and then waited for the frame to
+/// finish, once per ECS lock it took (menu, prediction, registries, connection):
+/// 5 ms on average, 16 ms at p99, 50 ms worst. Here the click is queued on the
+/// connection while the frame still runs, so it reaches the writer thread
+/// within microseconds of the slot data.
+///
+/// Same gates as the fast path: a purchase armed it, the first window to open
+/// is an "Auction View", the first item in slot 31 is a gold_nugget, and
+/// `fast_buy_clicked` is claimed before any click. Anything else disarms it and
+/// leaves the window to the Event::Packet handlers (bed timing, potato,
+/// feather). Locks shared with tokio tasks are only tried, never waited on: a
+/// task can hold one while it waits for this frame's ECS lock.
+fn instant_buy_on_packet(
+    state: &BotClientState,
+    ecs: &mut bevy_ecs::world::World,
+    entity: bevy_ecs::entity::Entity,
+    packet: &ClientboundGamePacket,
+) {
+    let stage = state.instant_buy.load(Ordering::Acquire);
+    let purchasing = || {
+        state
+            .bot_state
+            .try_read()
+            .is_some_and(|s| *s == BotState::Purchasing)
+    };
+    let window_id = match instant_buy_step(stage, packet, |title| {
+        state.handlers.parse_window_title(&title.to_string())
+    }) {
+        InstantBuyStep::Ignore => return,
+        InstantBuyStep::Disarm => {
+            state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
+            return;
+        }
+        InstantBuyStep::AwaitSlot(window_id) => {
+            if !purchasing() {
+                state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
+                return;
+            }
+            if let Some(mut opened) = state.bin_view_open_time.try_write() {
+                opened.get_or_insert_with(std::time::Instant::now);
+            }
+            state.instant_buy.store(window_id, Ordering::Release);
+            return;
+        }
+        InstantBuyStep::ReadSlot(window_id) => window_id,
+    };
+
+    let slot_31 = {
+        use azalea::entity::inventory::Inventory;
+        let Some(inventory) = ecs.get::<Inventory>(entity) else {
+            return;
+        };
+        if inventory.id != window_id as i32 {
+            return;
+        }
+        match inventory.menu().slots().get(31) {
+            Some(stack) if stack.is_present() => stack.kind().to_string().to_lowercase(),
+            _ => return,
+        }
+    };
+
+    // The first item in slot 31 decides, as on the fast path.
+    state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
+    if !slot_31.contains("gold_nugget") || !purchasing() {
+        return;
+    }
+    if state.fast_buy_clicked.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    let buy = write_click(ecs, entity, window_id, 31);
+    let confirm_window = next_container_id(window_id);
+    let pre_click =
+        (state.skip && buy.is_ok()).then(|| write_click(ecs, entity, confirm_window, 11));
+    if buy.is_err() {
+        // Let the fallback paths try: nothing went out.
+        state.fast_buy_clicked.store(false, Ordering::Release);
+    }
+    if state.skip {
+        state
+            .skip_click_sent
+            .store(matches!(pre_click, Some(Ok(_))), Ordering::Release);
+    }
+
+    // Logging waits until both clicks are queued.
+    if let Some(t0) = state.purchase_start_time.try_read().and_then(|t| *t) {
+        info!(
+            "[Timing] /viewauction → in-frame buy click: {:.1}ms",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    report_click(window_id, 31, buy);
+    if let Some(pre_click) = pre_click {
+        report_click(confirm_window, 11, pre_click);
+        info!(
+            "[AH] In-frame skip: pre-clicked confirm slot 11 on window {} (same burst)",
+            confirm_window
+        );
+    } else if buy.is_ok() {
+        info!("[AH] In-frame: gold_nugget confirmed — buy click sent");
     }
 }
 
@@ -795,6 +964,7 @@ impl BotClient {
             skip_click_sent: Arc::new(AtomicBool::new(false)),
             escrow_seen: Arc::new(AtomicBool::new(false)),
             fast_buy_clicked: Arc::new(AtomicBool::new(false)),
+            instant_buy: Arc::new(AtomicI32::new(INSTANT_BUY_OFF)),
             slot_data_notify: Arc::new(tokio::sync::Notify::new()),
             window_open_notify: Arc::new(tokio::sync::Notify::new()),
             window_open_info: Arc::new(RwLock::new(None)),
@@ -867,13 +1037,9 @@ impl BotClient {
                         tokio::time::sleep(crate::login_pacing::STABLE_AFTER).await;
                         crate::login_pacing::mark_stable();
                     });
-                    // Rebuild the accelerator plugin each attempt — it only wraps
-                    // the shared Notify/info Arcs held by BotClientState.
-                    let plugin = PacketAcceleratorPlugin::new(
-                        handler_state_clone.window_open_notify.clone(),
-                        handler_state_clone.window_open_info.clone(),
-                        handler_state_clone.slot_data_notify.clone(),
-                    );
+                    // Rebuild the accelerator plugin each attempt: it only wraps
+                    // the shared Arcs held by BotClientState.
+                    let plugin = PacketAcceleratorPlugin::new(handler_state_clone.clone());
                     let exit_result = {
                         let mut join_opts = azalea::JoinOpts::default();
                         // Route the game connection AND the Mojang session
@@ -1574,6 +1740,10 @@ pub struct BotClientState {
     /// and skip-click.  The Event::Packet handle_window_interaction checks this
     /// to avoid sending duplicate clicks.  Reset at the start of each purchase.
     pub fast_buy_clicked: Arc<AtomicBool>,
+    /// Stage of the in-frame buy click for the purchase in flight
+    /// ([`INSTANT_BUY_OFF`], [`INSTANT_BUY_AWAIT_VIEW`], or the auction view's
+    /// container id while slot 31 is still empty). See [`instant_buy_on_packet`].
+    pub instant_buy: Arc<AtomicI32>,
     /// Notified when ContainerSetSlot / ContainerSetContent arrives so the purchase
     /// handler can react instantly instead of polling every 10ms.
     pub slot_data_notify: Arc<tokio::sync::Notify>,
@@ -1747,6 +1917,7 @@ impl Default for BotClientState {
             skip_click_sent: Arc::new(AtomicBool::new(false)),
             escrow_seen: Arc::new(AtomicBool::new(false)),
             fast_buy_clicked: Arc::new(AtomicBool::new(false)),
+            instant_buy: Arc::new(AtomicI32::new(INSTANT_BUY_OFF)),
             slot_data_notify: Arc::new(tokio::sync::Notify::new()),
             window_open_notify: Arc::new(tokio::sync::Notify::new()),
             window_open_info: Arc::new(RwLock::new(None)),
@@ -4156,6 +4327,8 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
     // Increment the command generation counter so the GUI watchdog knows a new
     // command has started and should not auto-close windows from a previous command.
     state.command_generation.fetch_add(1, Ordering::SeqCst);
+    // A purchase arms the in-frame buy click below; any newer command ends it.
+    state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
 
     info!("Executing command: {:?}", command.command_type);
 
@@ -4239,8 +4412,16 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
 
             // Set state to purchasing
             *state.bot_state.write() = BotState::Purchasing;
+            // The view is at least one round trip away, so arming after the send
+            // cannot miss it.
+            state
+                .instant_buy
+                .store(INSTANT_BUY_AWAIT_VIEW, Ordering::Release);
 
             // ---- Fast-path purchase task ----
+            // Fallback for the in-frame click (`instant_buy_on_packet`), which
+            // normally claims `fast_buy_clicked` first, in the frame that
+            // delivers slot 31. This task then finds the claim and stops.
             // Spawn a task that waits on the ECS observer's window_open_notify
             // (fires during apply_deferred, 20-70ms BEFORE Event::Packet delivers
             // the OpenScreen event).  When the BIN Auction View opens, this task
@@ -8847,10 +9028,10 @@ fn bed_window_change(open_id: i32, bed_window: u8) -> Option<BedWindowChange> {
 /// from the server's state of the open menu, and predicts nothing.
 ///
 /// Returns `None` before the inventory exists (before login), which falls
-/// back to the legacy packet shape. The ECS guard is released on return, so
-/// the caller can lock the world and the connection afterwards.
+/// back to the legacy packet shape.
 fn predicted_left_click(
-    bot: &Client,
+    ecs: &mut bevy_ecs::world::World,
+    entity: bevy_ecs::entity::Entity,
     window_id: u8,
     slot: i16,
 ) -> Option<azalea_client::inventory::PredictedClick> {
@@ -8859,41 +9040,40 @@ fn predicted_left_click(
     use azalea_inventory::operations::{ClickOperation, PickupClick};
     use azalea_inventory::ItemStack;
 
-    bot.query_self::<(&Inventory, Option<&mut ClickPrediction>), _>(|(inventory, prediction)| {
-        match prediction {
-            Some(mut prediction) if inventory.id == window_id as i32 => predict_click(
-                inventory,
-                &mut prediction,
-                &ClickOperation::Pickup(PickupClick::Left {
-                    slot: Some(slot as u16),
-                }),
-                &Default::default(),
-            ),
-            _ => {
-                let clicked = inventory
-                    .menu()
-                    .slots()
-                    .get(slot as usize)
-                    .cloned()
-                    .unwrap_or(ItemStack::Empty);
-                let pickup = matches!(inventory.carried, ItemStack::Empty) && clicked.is_present();
-                PredictedClick {
-                    state_id: inventory.state_id,
-                    changed_slots: if pickup {
-                        vec![(slot as u16, ItemStack::Empty)]
-                    } else {
-                        Vec::new()
-                    },
-                    carried: if pickup {
-                        clicked
-                    } else {
-                        inventory.carried.clone()
-                    },
-                }
+    let mut query = ecs.query::<(&Inventory, Option<&mut ClickPrediction>)>();
+    let (inventory, prediction) = query.get_mut(ecs, entity).ok()?;
+    Some(match prediction {
+        Some(mut prediction) if inventory.id == window_id as i32 => predict_click(
+            inventory,
+            &mut prediction,
+            &ClickOperation::Pickup(PickupClick::Left {
+                slot: Some(slot as u16),
+            }),
+            &Default::default(),
+        ),
+        _ => {
+            let clicked = inventory
+                .menu()
+                .slots()
+                .get(slot as usize)
+                .cloned()
+                .unwrap_or(ItemStack::Empty);
+            let pickup = matches!(inventory.carried, ItemStack::Empty) && clicked.is_present();
+            PredictedClick {
+                state_id: inventory.state_id,
+                changed_slots: if pickup {
+                    vec![(slot as u16, ItemStack::Empty)]
+                } else {
+                    Vec::new()
+                },
+                carried: if pickup {
+                    clicked
+                } else {
+                    inventory.carried.clone()
+                },
             }
         }
     })
-    .ok()
 }
 
 /// Monotonic milliseconds since process start.
@@ -9010,25 +9190,69 @@ fn click_gate(window_id: u8, slot: i16) -> bool {
 /// `HashedStack::from_item_stack`: vanilla hashes the patch after dropping
 /// entries equal to the item's defaults, azalea hashes the raw wire patch.
 ///
-/// Returns `true` when the click went out. `false` only when an opt-in spacing
-/// floor (`BAF_CLICK_GAP_MS`, off by default) suppressed it.
+/// Returns `true` when the click went out. `false` when an opt-in spacing
+/// floor (`BAF_CLICK_GAP_MS`, off by default) suppressed it, or there is no
+/// in-game connection.
+///
+/// Takes the ECS lock once for the whole click ([`write_click`]); it used to
+/// take it four times, and each one waited for the running frame to finish.
 fn send_raw_click(bot: &Client, window_id: u8, slot: i16) -> bool {
+    let result = write_click(&mut bot.ecs.write(), bot.entity, window_id, slot);
+    report_click(window_id, slot, result)
+}
+
+/// Why [`write_click`] did not send a click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickNotSent {
+    /// The opt-in spacing floor suppressed it.
+    Gated,
+    /// The connection is not in the game protocol state.
+    NotInGame,
+    /// No connection, or no registries to hash the items with.
+    Unavailable,
+}
+
+/// Build a vanilla-shaped left click on `slot` of `window_id` from the client
+/// state in `ecs` and queue it on the connection, all under one borrow of the
+/// world. Callers either hold the ECS lock ([`send_raw_click`]) or run inside
+/// the frame ([`instant_buy_on_packet`]). It does not log on success, so the
+/// caller can queue several clicks before paying for log output
+/// ([`report_click`]).
+///
+/// Returns the state id echoed in the packet.
+fn write_click(
+    ecs: &mut bevy_ecs::world::World,
+    entity: bevy_ecs::entity::Entity,
+    window_id: u8,
+    slot: i16,
+) -> Result<u32, ClickNotSent> {
+    use azalea_client::local_player::WorldHolder;
     use azalea_protocol::packets::game::s_container_click::{
         HashedStack, ServerboundContainerClick,
     };
 
+    // Before the gate and the prediction, so a click that cannot go out
+    // neither counts as sent nor moves the predicted slots.
+    match ecs.get::<RawConnection>(entity) {
+        None => return Err(ClickNotSent::Unavailable),
+        Some(conn) if !raw_game_write_allowed(conn.state, "click") => {
+            return Err(ClickNotSent::NotInGame)
+        }
+        Some(_) => {}
+    }
+
     if !click_gate(window_id, slot) {
-        return false;
+        return Err(ClickNotSent::Gated);
     }
 
     let prediction = if *LEGACY_CLICK_SHAPE {
         None
     } else {
-        predicted_left_click(bot, window_id, slot)
+        predicted_left_click(ecs, entity, window_id, slot)
     };
     // Echoed into the packet and logged, so a stale azalea-tracked state_id is
     // visible in the log instead of being an invisible assumption.
-    let echoed_state_id = prediction.as_ref().map(|p| p.state_id).unwrap_or(0);
+    let echoed_state_id = prediction.as_ref().map_or(0, |p| p.state_id);
 
     let packet = match prediction {
         None => ServerboundContainerClick {
@@ -9040,56 +9264,70 @@ fn send_raw_click(bot: &Client, window_id: u8, slot: i16) -> bool {
             changed_slots: Default::default(),
             carried_item: HashedStack(None),
         },
-        Some(click) => match bot.with_registry_holder(|reg| ServerboundContainerClick {
-            container_id: window_id as i32,
-            state_id: click.state_id,
-            slot_num: slot,
-            button_num: 0,
-            click_type: ClickType::Pickup,
-            changed_slots: click
-                .changed_slots
-                .iter()
-                .map(|(index, item)| (*index, vanilla_stack::hashed_stack(item, reg)))
-                .collect(),
-            carried_item: vanilla_stack::hashed_stack(&click.carried, reg),
-        }) {
-            Ok(packet) => packet,
-            Err(error) => {
-                error!("Cannot build click without the active registry holder: {error}");
-                return false;
+        Some(click) => {
+            let Some(world_holder) = ecs.get::<WorldHolder>(entity) else {
+                error!("Cannot build click without the active registry holder");
+                return Err(ClickNotSent::Unavailable);
+            };
+            let world = world_holder.shared.read();
+            let reg = &world.registries;
+            ServerboundContainerClick {
+                container_id: window_id as i32,
+                state_id: click.state_id,
+                slot_num: slot,
+                button_num: 0,
+                click_type: ClickType::Pickup,
+                changed_slots: click
+                    .changed_slots
+                    .iter()
+                    .map(|(index, item)| (*index, vanilla_stack::hashed_stack(item, reg)))
+                    .collect(),
+                carried_item: vanilla_stack::hashed_stack(&click.carried, reg),
             }
-        },
+        }
     };
-    let in_game = std::cell::Cell::new(true);
-    if let Err(error) = bot.with_raw_connection_mut(|mut raw_conn| {
-        if !raw_game_write_allowed(raw_conn.state, "click") {
-            in_game.set(false);
-            return;
-        }
-        if let Err(e) = raw_conn.write(packet) {
-            error!(
-                "raw click write failed (window {} slot {}): {e}",
-                window_id, slot
-            );
-        }
-    }) {
-        error!("Cannot send raw click without an active connection: {error}");
-        return false;
-    }
-    if !in_game.get() {
-        warn!(
-            "Not clicking slot {} in window {}: the connection left game state",
-            slot, window_id
+
+    let Some(mut conn) = ecs.get_mut::<RawConnection>(entity) else {
+        return Err(ClickNotSent::Unavailable);
+    };
+    if let Err(e) = conn.write(packet) {
+        error!(
+            "raw click write failed (window {} slot {}): {e}",
+            window_id, slot
         );
-        return false;
     }
-    // If azalea's tracked state_id is itself always 0, the echo is cosmetic and
-    // the desync signal lives somewhere else.
-    info!(
-        "Raw-clicked slot {} in window {} (state_id {})",
-        slot, window_id, echoed_state_id
-    );
-    true
+    Ok(echoed_state_id)
+}
+
+/// Log the outcome of a [`write_click`]; `true` when the click went out.
+fn report_click(window_id: u8, slot: i16, result: Result<u32, ClickNotSent>) -> bool {
+    match result {
+        Ok(state_id) => {
+            // If azalea's tracked state_id is itself always 0, the echo is
+            // cosmetic and the desync signal lives somewhere else.
+            info!(
+                "Raw-clicked slot {} in window {} (state_id {})",
+                slot, window_id, state_id
+            );
+            true
+        }
+        // click_gate already logged it.
+        Err(ClickNotSent::Gated) => false,
+        Err(ClickNotSent::NotInGame) => {
+            warn!(
+                "Not clicking slot {} in window {}: the connection left game state",
+                slot, window_id
+            );
+            false
+        }
+        Err(ClickNotSent::Unavailable) => {
+            error!(
+                "Cannot send raw click on slot {} in window {} without an active connection",
+                slot, window_id
+            );
+            false
+        }
+    }
 }
 
 // ═══════════════════════════ Drill part-out ═══════════════════════════
@@ -10369,6 +10607,108 @@ mod tests {
         assert_eq!(super::next_container_id(100), 1);
         // Defensive: anything above 100 also restarts at 1.
         assert_eq!(super::next_container_id(255), 1);
+    }
+
+    #[test]
+    fn instant_buy_takes_the_first_auction_view_then_reads_its_slot_31() {
+        use super::{instant_buy_step, InstantBuyStep, INSTANT_BUY_AWAIT_VIEW, INSTANT_BUY_OFF};
+        use azalea::registry::builtin::MenuKind;
+        use azalea_chat::FormattedText;
+        use azalea_inventory::ItemStack;
+        use azalea_protocol::packets::game::{
+            c_container_close::ClientboundContainerClose,
+            c_container_set_content::ClientboundContainerSetContent,
+            c_container_set_slot::ClientboundContainerSetSlot,
+            c_open_screen::ClientboundOpenScreen, ClientboundGamePacket as P,
+        };
+
+        let open = |container_id| {
+            P::OpenScreen(ClientboundOpenScreen {
+                container_id,
+                menu_type: MenuKind::Generic9x6,
+                title: FormattedText::from("ignored, the title closure decides"),
+            })
+        };
+        let content = |container_id| {
+            P::ContainerSetContent(ClientboundContainerSetContent {
+                container_id,
+                state_id: 1,
+                items: Vec::new(),
+                carried_item: ItemStack::Empty,
+            })
+        };
+        let set_slot = |container_id, slot| {
+            P::ContainerSetSlot(ClientboundContainerSetSlot {
+                container_id,
+                state_id: 2,
+                slot,
+                item_stack: ItemStack::Empty,
+            })
+        };
+        let close = P::ContainerClose(ClientboundContainerClose { container_id: 12 });
+        let step = |stage, packet: &P, title: &str| {
+            let title = title.to_string();
+            instant_buy_step(stage, packet, move |_| title)
+        };
+        let bin_view = "BIN Auction View";
+
+        // Not armed: nothing is ours.
+        assert_eq!(
+            step(INSTANT_BUY_OFF, &open(12), bin_view),
+            InstantBuyStep::Ignore
+        );
+        assert_eq!(
+            step(INSTANT_BUY_OFF, &content(12), bin_view),
+            InstantBuyStep::Ignore
+        );
+
+        // Armed: the first window decides.
+        assert_eq!(
+            step(INSTANT_BUY_AWAIT_VIEW, &open(12), bin_view),
+            InstantBuyStep::AwaitSlot(12)
+        );
+        assert_eq!(
+            step(INSTANT_BUY_AWAIT_VIEW, &open(12), "Auction View"),
+            InstantBuyStep::AwaitSlot(12)
+        );
+        assert_eq!(
+            step(INSTANT_BUY_AWAIT_VIEW, &open(12), "Auction House"),
+            InstantBuyStep::Disarm
+        );
+        assert_eq!(
+            step(INSTANT_BUY_AWAIT_VIEW, &open(0), bin_view),
+            InstantBuyStep::Disarm
+        );
+        // Slot data before the view opened is someone else's.
+        assert_eq!(
+            step(INSTANT_BUY_AWAIT_VIEW, &content(12), bin_view),
+            InstantBuyStep::Ignore
+        );
+
+        // The view is open: only its own content and its slot 31 count.
+        assert_eq!(
+            step(12, &content(12), bin_view),
+            InstantBuyStep::ReadSlot(12)
+        );
+        assert_eq!(
+            step(12, &set_slot(12, 31), bin_view),
+            InstantBuyStep::ReadSlot(12)
+        );
+        assert_eq!(
+            step(12, &set_slot(12, 30), bin_view),
+            InstantBuyStep::Ignore
+        );
+        assert_eq!(step(12, &content(13), bin_view), InstantBuyStep::Ignore);
+        assert_eq!(step(12, &set_slot(0, 31), bin_view), InstantBuyStep::Ignore);
+        // A second window or a close before slot 31 arrived ends it.
+        assert_eq!(step(12, &open(13), bin_view), InstantBuyStep::Disarm);
+        assert_eq!(step(12, &close, bin_view), InstantBuyStep::Disarm);
+
+        // The title is only parsed for an OpenScreen.
+        assert_eq!(
+            instant_buy_step(12, &content(12), |_| unreachable!("title parsed")),
+            InstantBuyStep::ReadSlot(12)
+        );
     }
 
     #[test]
