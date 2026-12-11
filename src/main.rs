@@ -1945,6 +1945,7 @@ async fn main() -> Result<()> {
     bot_client.set_auto_cookie_hours(config.auto_cookie);
     bot_client.bedtiming = config.bedtiming_enabled();
     bot_client.skip = config.skip_enabled();
+    bot_client.bed_skip = config.bed_skip_enabled();
     bot_client.bed_spam_click_delay = config.bed_spam_click_delay;
     bot_client.bed_pre_click_ms = config.bed_pre_click_ms;
     bot_client.bazaar_order_cancel_minutes_per_million =

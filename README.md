@@ -382,6 +382,7 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 | `bed_pre_click_ms` | integer | `30` | How many ms before the COFL `purchaseAt` deadline to start clicking (used with bedtiming) |
 | `bedtiming` | boolean | `true` | Use COFL `purchaseAt` timing to pre-click grace-period (bed) auctions. Enabled by default. (Formerly `freemoney`.) |
 | `skip` | boolean | `false` | Fast-buy: pre-click the Confirm Purchase button in the same packet burst as the buy click (alias: `fastbuy`) |
+| `bed_skip` | boolean | `false` | Bed skip: fast-buy for timed (grace-period) beds. Sends one Buy + Confirm burst 15 ms after COFL `purchaseAt`, so the buy can finish in the tick the bed lifts instead of a round trip later. Needs `bedtiming` and an NTP-synced clock; if a burst reaches Hypixel before the bed lifts it writes `bed_skip = false` and stays off until turned back on by hand (alias: `bedskip`) |
 
 ### Auction House
 

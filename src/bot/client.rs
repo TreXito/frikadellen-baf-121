@@ -15,7 +15,7 @@ use bevy_app::AppExit;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -141,6 +141,275 @@ fn next_container_id(window_id: u8) -> u8 {
     } else {
         window_id + 1
     }
+}
+
+/// Bed skip sends its Buy + Confirm pair this long after COFL's `purchaseAt`,
+/// by the local clock, so the pair reaches Hypixel after the grace period has
+/// ended.
+///
+/// The Confirm half goes to the window the Buy click is expected to open, so it
+/// is only safe on a Buy click Hypixel accepts. On 16 timed bed buys
+/// (juvenile-linux, 2026-11-11..14) the auction lifted ~5 ms after
+/// `purchaseAt`. Leaving 15 ms after it, plus the one-way trip, keeps ~10 ms for
+/// clock error. That costs the first tick only when a server tick falls between
+/// the lift and the pair's arrival (~25% at a 5 ms RTT); the Buy-only bed
+/// clicks before the pair still take that tick, and the pair's Confirm still
+/// beats the reactive one. Aiming earlier would bracket the lift instead, and
+/// every pair that lands before it would put a click into a window that never
+/// opens, the click class behind the 2026-12-01 Watchdog ban.
+const BED_SKIP_AFTER_PURCHASE_AT_MS: u64 = 15;
+/// How far `purchaseAt` may disagree with the bed's own "M:SS" countdown before
+/// bed skip stops trusting it with a Confirm pre-click. The countdown is whole
+/// seconds, so this only catches a timestamp or a system clock that is off by
+/// more than a second; the margin above covers the milliseconds.
+const BED_SKIP_COUNTDOWN_TOLERANCE_MS: u64 = 1500;
+/// Round trip assumed for the settle wait before any ping has been measured.
+const BED_SKIP_DEFAULT_RTT_MS: u64 = 150;
+/// Farthest ahead a `purchaseAt` can aim a pair: the bed loop gives up 70 s
+/// after it starts, so a pair planned later would never go out.
+const BED_SKIP_MAX_AHEAD_MS: u64 = 70_000;
+
+/// Set when a bed skip pair reached Hypixel before the bed lifted, so its
+/// Confirm went to a window that never opened. Bed skip then stays off until it
+/// is turned back on by hand: once is a mistimed `purchaseAt` or clock, twice is
+/// a pattern, and every one of those clicks is the kind that preceded the
+/// 2026-12-01 Watchdog ban. `trip_bed_skip` also writes `bed_skip = false` to
+/// config.toml, because the bot re-execs itself on every rest break, account
+/// switch and stall, and a static would come back false each time.
+static BED_SKIP_TRIPPED: AtomicBool = AtomicBool::new(false);
+/// A bed skip pair's Buy and Confirm went out for the current purchase. Holds
+/// the instant the pair was sent; taken by the Confirm Purchase handler, and
+/// cleared at purchase start.
+static BED_SKIP_PAIR: parking_lot::Mutex<Option<tokio::time::Instant>> =
+    parking_lot::const_mutex(None);
+/// How many Buy clicks the bed loop had sent for the current purchase when bed
+/// skip's pair went out (0 = no pair out). A grace-period reply to the Nth Buy
+/// click counts from 1, so this is the reply count at which at least one reply
+/// came from the pair's Buy or a later one: the pair arrived during the grace
+/// period.
+static BED_SKIP_PAIR_BUY_NTH: AtomicU32 = AtomicU32::new(0);
+/// "This BIN sale is still in its grace period!" replies seen for the current
+/// purchase. Hypixel sends one per Buy click it refuses during the grace
+/// period; counting under-reports if it drops or merges any, never over-reports.
+static BED_SKIP_GRACE_REPLIES: AtomicU32 = AtomicU32::new(0);
+
+/// Turn bed skip off, once, say why, and write `bed_skip = false` so the setting
+/// survives the bot re-execing itself.
+fn trip_bed_skip(state: &BotClientState, why: &str) {
+    if BED_SKIP_TRIPPED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // The trip static does not survive `restart_process` (rest breaks, account
+    // switches, stalls), config.toml does. Off the poll loop: this runs from the
+    // bed loop and from the packet handler.
+    tokio::task::spawn_blocking(|| {
+        if let Err(e) =
+            crate::config::ConfigLoader::new().update_property(|config| config.bed_skip = false)
+        {
+            warn!("[AH] Bed skip: could not write bed_skip = false to config.toml: {e}");
+        }
+    });
+    warn!(
+        "[AH] Bed skip: {}. Bed skip is off until you turn it back on (bed_skip = false written to config.toml): check purchaseAt and the system clock (NTP)",
+        why
+    );
+    let _ = state.event_tx.send(BotEvent::ChatMessage(
+        "\u{00A7}f[\u{00A7}4BAF\u{00A7}f]: \u{00A7}cBed skip turned itself off: a Buy + Confirm pair reached Hypixel before the bed lifted. Check the system clock (NTP), then turn bed_skip back on.".to_string(),
+    ));
+}
+
+/// The pair's own settle window, from the instant it was sent: long enough for
+/// an accepted pair to open Confirm Purchase, be handled, and have its escrow
+/// message arrive, so a late window is not taken for a refused Buy. Two round
+/// trips plus a second is deliberately generous: the check it feeds turns bed
+/// skip off until it is turned back on by hand, so it fires on a bed that is
+/// really still up, not on a slow server.
+fn bed_skip_settle_after_send(sent_at: tokio::time::Instant) -> tokio::time::Instant {
+    let rtt_ms = crate::hypixel_ping::latest_live_ping_ms()
+        .unwrap_or(BED_SKIP_DEFAULT_RTT_MS)
+        .max(BED_SKIP_DEFAULT_RTT_MS);
+    sent_at + tokio::time::Duration::from_millis(bed_skip_settle_ms(rtt_ms))
+}
+
+/// Last instant a bed skip pair's Confirm can still land, from the instant the
+/// pair was sent. The Confirm rides in the same flush as the pair's Buy and
+/// names the window that Buy opens, so it is applied with that Buy or not at
+/// all: one trip covers it, plus the miss margin the nugget rule already
+/// allows. When an earlier Buy-only bed click opened the window instead, the
+/// pair's Buy is refused and its Confirm lands on that open window, which is
+/// the case this waits for.
+///
+/// Deliberately not [`bed_skip_settle_after_send`]: that window is generous
+/// because it feeds a trip that turns the feature off, and reusing it would
+/// make the one recovery click an accepted bed needs arrive a second late.
+fn bed_skip_pair_confirm_due(sent_at: tokio::time::Instant) -> tokio::time::Instant {
+    let rtt_ms = crate::hypixel_ping::latest_live_ping_ms()
+        .unwrap_or(BED_SKIP_DEFAULT_RTT_MS)
+        .max(BED_SKIP_DEFAULT_RTT_MS);
+    sent_at + tokio::time::Duration::from_millis(rtt_ms.saturating_add(CONFIRM_PRECLICK_MISS_MS))
+}
+
+/// When the Confirm Purchase handler may send its reactive click if the pair's
+/// Confirm never landed. Normally that is [`CONFIRM_PRECLICK_MISS_MS`] after the
+/// window opened. When a bed skip pair is out, it can still be in flight: an
+/// earlier Buy-only bed click may have opened this window, and the pair's
+/// Confirm then lands one trip after the pair was sent
+/// ([`bed_skip_pair_confirm_due`]).
+fn confirm_miss_at(
+    opened_at: tokio::time::Instant,
+    pair_due_at: Option<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    let base = opened_at + tokio::time::Duration::from_millis(CONFIRM_PRECLICK_MISS_MS);
+    match pair_due_at {
+        Some(due_at) => base.max(due_at),
+        None => base,
+    }
+}
+
+/// Start of a purchase: no pre-click is out yet, and nothing carries over from
+/// the last one. A pair whose Confirm the handler never took belongs to a view
+/// that closed without a purchase; say so, since its Confirm went to a window
+/// that never opened.
+fn reset_bed_skip_before_purchase() {
+    if BED_SKIP_PAIR.lock().take().is_some() {
+        info!(
+            "[AH] Bed skip: the last pair's Confirm never reached a Confirm Purchase window (that view closed without a buy)"
+        );
+    }
+    BED_SKIP_PAIR_BUY_NTH.store(0, Ordering::Relaxed);
+    BED_SKIP_GRACE_REPLIES.store(0, Ordering::Relaxed);
+}
+
+/// Milliseconds from now until bed skip sends its pair, given how far away
+/// `purchaseAt` is. `None` when `purchaseAt` is not in the future (a bed still
+/// showing after it means this clock or the timestamp is off) or is beyond
+/// [`BED_SKIP_MAX_AHEAD_MS`].
+fn bed_skip_send_in_ms(purchase_at_in_ms: i64) -> Option<u64> {
+    u64::try_from(purchase_at_in_ms)
+        .ok()
+        .filter(|&ms| ms > 0 && ms <= BED_SKIP_MAX_AHEAD_MS)
+        .map(|ms| ms + BED_SKIP_AFTER_PURCHASE_AT_MS)
+}
+
+/// Whether `purchaseAt` agrees with the countdown the bed item shows. A bed
+/// without a readable countdown does not veto.
+fn purchase_at_matches_countdown(purchase_at_in_ms: u64, countdown_secs: Option<u64>) -> bool {
+    countdown_secs.is_none_or(|secs| {
+        purchase_at_in_ms.abs_diff(secs.saturating_mul(1000)) <= BED_SKIP_COUNTDOWN_TOLERANCE_MS
+    })
+}
+
+/// How long after the pair a bed that is still up proves the pair came too
+/// early. An accepted pair replaces the view one round trip later, plus a server
+/// tick; this waits two of them plus a second, so neither a lag spike nor a slow
+/// Confirm Purchase is taken for a miss. Waiting costs nothing: Buy-only bed
+/// clicks go on meanwhile. See [`bed_skip_settle_after_send`]; the Confirm
+/// Purchase handler uses the tighter [`bed_skip_pair_confirm_due`], so a pair
+/// that really missed still gets its recovery click on the nugget rule's
+/// timescale.
+fn bed_skip_settle_ms(rtt_ms: u64) -> u64 {
+    rtt_ms.saturating_mul(2).saturating_add(1_000)
+}
+
+/// When bed skip sends the Buy + Confirm pair for one timed bed.
+#[derive(Debug, Clone, Copy)]
+struct BedSkipPlan {
+    send_at: tokio::time::Instant,
+}
+
+/// A pair whose Confirm went out, waiting to see whether Hypixel took it.
+#[derive(Debug, Clone, Copy)]
+struct BedSkipSent {
+    settle_until: tokio::time::Instant,
+    confirm_window: u8,
+}
+
+/// Plan bed skip's pair for the bed in slot 31 of the open view. `None` means
+/// Buy-only bed clicks, exactly as without bed skip.
+fn plan_bed_skip(bot: &Client, purchase_at_in_ms: Option<i64>) -> Option<BedSkipPlan> {
+    use azalea::entity::inventory::Inventory;
+
+    if BED_SKIP_TRIPPED.load(Ordering::Relaxed) {
+        info!("[AH] Bed skip: off until restart after an early pair, Buy clicks only");
+        return None;
+    }
+    let Some(diff) = purchase_at_in_ms else {
+        info!("[AH] Bed skip: no purchaseAt for this bed, Buy clicks only");
+        return None;
+    };
+    let Some(send_in_ms) = bed_skip_send_in_ms(diff) else {
+        if diff <= 0 {
+            warn!(
+                "[AH] Bed skip: bed still up {}ms after purchaseAt, not trusting it with a Confirm pre-click",
+                diff.unsigned_abs()
+            );
+        } else {
+            warn!(
+                "[AH] Bed skip: purchaseAt is {}ms away, past the bed wait, Buy clicks only",
+                diff
+            );
+        }
+        return None;
+    };
+    let countdown_secs = bot.component::<Inventory>().ok().and_then(|inv| {
+        inv.menu()
+            .slots()
+            .get(31)
+            .and_then(parse_bed_remaining_secs)
+    });
+    if !purchase_at_matches_countdown(diff as u64, countdown_secs) {
+        warn!(
+            "[AH] Bed skip: purchaseAt is {}ms away but the bed shows {}s, not trusting it with a Confirm pre-click",
+            diff,
+            countdown_secs.unwrap_or_default()
+        );
+        return None;
+    }
+    info!(
+        "[AH] Bed skip: Buy + Confirm pair in {}ms ({}ms after purchaseAt)",
+        send_in_ms, BED_SKIP_AFTER_PURCHASE_AT_MS
+    );
+    // Measured from this instant, a few hundred microseconds after the
+    // SystemTime::now() the offset came from. Nothing between here and the send
+    // moves the target.
+    Some(BedSkipPlan {
+        send_at: tokio::time::Instant::now() + tokio::time::Duration::from_millis(send_in_ms),
+    })
+}
+
+/// Send bed skip's Buy click on slot 31 and its Confirm click on the window
+/// that Buy opens, under one borrow of the world, like the in-frame nugget
+/// skip: both reach Hypixel in one flush and are handled in one tick.
+///
+/// Returns `None`, with nothing sent, when the auction view is no longer the
+/// open container. azalea moves `Inventory::id` to a new window inside the
+/// OpenScreen packet handler, before it queues the `Event::Packet` that starts
+/// the Confirm Purchase handler. So while this holds the world lock and the
+/// view is still open, that handler has not started, and it reads the
+/// `skip_click_sent` set here: it never adds a second confirm click to this
+/// pair's. Otherwise `(buy sent, confirm sent)`.
+fn send_bed_skip_pair(bot: &Client, state: &BotClientState, window_id: u8) -> Option<(bool, bool)> {
+    use azalea::entity::inventory::Inventory;
+
+    let confirm_window = next_container_id(window_id);
+    let (buy, confirm) = {
+        let mut ecs = bot.ecs.write();
+        if ecs.get::<Inventory>(bot.entity).map(|inv| inv.id) != Some(window_id as i32) {
+            return None;
+        }
+        let buy = write_click(&mut ecs, bot.entity, window_id, 31);
+        let confirm = buy
+            .is_ok()
+            .then(|| write_click(&mut ecs, bot.entity, confirm_window, 11));
+        if matches!(confirm, Some(Ok(_))) {
+            state.skip_click_sent.store(true, Ordering::Release);
+            *BED_SKIP_PAIR.lock() = Some(tokio::time::Instant::now());
+        }
+        (buy, confirm)
+    };
+    let buy_sent = report_click(window_id, 31, buy);
+    let confirm_sent = confirm.is_some_and(|c| report_click(confirm_window, 11, c));
+    Some((buy_sent, confirm_sent))
 }
 
 /// How long a hand-sent `/viewauction` arms the Idle auto-buy. Hypixel opens
@@ -661,6 +930,8 @@ pub struct BotClient {
     pub bedtiming: bool,
     /// Enable skip-click: pre-click confirm on predicted Confirm Purchase window.
     pub skip: bool,
+    /// Enable bed skip: send one Buy + Confirm pair just after a timed bed lifts.
+    pub bed_skip: bool,
     /// Interval in milliseconds for grace-period bed/gold_nugget click loops.
     pub bed_spam_click_delay: u64,
     /// Item name to sell via bazaar "Sell Instantly" when inventory is full
@@ -848,6 +1119,7 @@ impl BotClient {
             auto_cookie_hours: Arc::new(RwLock::new(0)),
             bedtiming: false,
             skip: false,
+            bed_skip: false,
             bed_spam_click_delay: 100,
             insta_sell_item: Arc::new(RwLock::new(None)),
             bed_pre_click_ms: 100,
@@ -972,6 +1244,7 @@ impl BotClient {
             auto_cookie_hours: self.auto_cookie_hours.clone(),
             bedtiming: self.bedtiming,
             skip: self.skip,
+            bed_skip: self.bed_skip,
             bed_spam_click_delay: self.bed_spam_click_delay,
             cookie_time_secs: Arc::new(RwLock::new(0)),
             cookie_step: Arc::new(RwLock::new(CookieStep::Initial)),
@@ -1761,6 +2034,8 @@ pub struct BotClientState {
     pub bedtiming: bool,
     /// Enable skip-click: pre-click confirm on predicted Confirm Purchase window.
     pub skip: bool,
+    /// Enable bed skip: send one Buy + Confirm pair just after a timed bed lifts.
+    pub bed_skip: bool,
     /// Interval in milliseconds for grace-period bed/gold_nugget click loops.
     pub bed_spam_click_delay: u64,
     /// Measured remaining cookie time in seconds (set during CheckingCookie).
@@ -1925,6 +2200,7 @@ impl Default for BotClientState {
             auto_cookie_hours: Arc::new(RwLock::new(0)),
             bedtiming: false,
             skip: false,
+            bed_skip: false,
             bed_spam_click_delay: 100,
             cookie_time_secs: Arc::new(RwLock::new(0)),
             cookie_step: Arc::new(RwLock::new(CookieStep::Initial)),
@@ -3197,6 +3473,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         .grace_period_spam_active
                         .store(false, Ordering::Relaxed);
                     state.skip_click_sent.store(false, Ordering::Relaxed);
+                    reset_bed_skip_before_purchase();
                     *state.purchase_start_time.write() = None;
                     *state.pending_purchase_at_ms.write() = None;
                     state.bed_timing_active.store(false, Ordering::Relaxed);
@@ -3470,6 +3747,21 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     });
                 }
             } else if clean_message.contains("This BIN sale is still in its grace period!") {
+                // Every grace refusal below the pair's Buy number can be an
+                // earlier Buy-only bed click; the Nth and later ones cannot. So
+                // reaching N means bed skip's Buy arrived before the lift, and
+                // its Confirm went to a window that never opened. This holds
+                // however the bed loop ends, including the contested losses
+                // where the settle check never gets to look.
+                let replies = BED_SKIP_GRACE_REPLIES.fetch_add(1, Ordering::AcqRel) + 1;
+                let pair_buy_nth = BED_SKIP_PAIR_BUY_NTH.load(Ordering::Acquire);
+                if pair_buy_nth > 0 && replies >= pair_buy_nth {
+                    BED_SKIP_PAIR_BUY_NTH.store(0, Ordering::Relaxed);
+                    trip_bed_skip(
+                        &state,
+                        "Hypixel refused a Buy click sent after the pair as still in its grace period, so the pair reached it before the lift and its Confirm went to a window that never opened",
+                    );
+                }
                 // Hypixel rejected the buy click because the BIN is in its grace period,
                 // but slot 31 already shows gold_nugget (not a bed).  Keep clicking every
                 // 100 ms until the Confirm Purchase window opens — matches
@@ -4409,6 +4701,12 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // Reset fast-buy flag before setting state to Purchasing.
             state.fast_buy_clicked.store(false, Ordering::Relaxed);
             state.escrow_seen.store(false, Ordering::Relaxed);
+            // No pre-click is out for this purchase yet. A `true` left by an
+            // earlier one whose Confirm window never opened (an early bed skip
+            // pair, a lost race) would make the Confirm Purchase handler hold
+            // back its click for this purchase.
+            state.skip_click_sent.store(false, Ordering::Relaxed);
+            reset_bed_skip_before_purchase();
 
             // Set state to purchasing
             *state.bot_state.write() = BotState::Purchasing;
@@ -4907,6 +5205,8 @@ async fn handle_window_interaction(
         *state.last_buy_via_bed.write() = None;
         state.fast_buy_clicked.store(false, Ordering::Relaxed);
         state.escrow_seen.store(false, Ordering::Relaxed);
+        state.skip_click_sent.store(false, Ordering::Relaxed);
+        reset_bed_skip_before_purchase();
         bot_state = BotState::Purchasing;
     }
 
@@ -5035,6 +5335,11 @@ async fn handle_window_interaction(
                     } else {
                         state.bed_spam_click_delay.max(1)
                     };
+                    // Bed skip's pair, while it is still to come.
+                    let mut bed_skip_plan: Option<BedSkipPlan> = None;
+                    // Bed skip's pair after its Confirm went out, until Hypixel
+                    // has had time to take it.
+                    let mut bed_skip_sent: Option<BedSkipSent> = None;
 
                     if state.bedtiming {
                         // Bedtiming mode: use COFL purchaseAt timing for bed auctions.
@@ -5056,16 +5361,25 @@ async fn handle_window_interaction(
                         } else {
                             state.bed_pre_click_ms
                         };
-                        // Convert the raw epoch-ms timestamp to a remaining-ms delta.
-                        let remaining_ms_from_purchase_at = state.pending_purchase_at_ms.read()
+                        // Signed ms from now until COFL's purchaseAt.
+                        let purchase_at_in_ms: Option<i64> = state
+                            .pending_purchase_at_ms
+                            .read()
                             .and_then(|purchase_at_ms| {
                                 let now_ms = std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .ok()
                                     .map(|d| d.as_millis() as i64)?;
-                                let diff = purchase_at_ms - now_ms;
-                                if diff <= 0 { None } else { Some(diff as u64) }
-                            })
+                                Some(purchase_at_ms - now_ms)
+                            });
+                        // Only the millisecond purchaseAt can aim a Confirm click; the
+                        // bed's own "M:SS" countdown fallback below is whole seconds.
+                        if state.bed_skip {
+                            bed_skip_plan = plan_bed_skip(bot, purchase_at_in_ms);
+                        }
+                        // Convert to a remaining-ms delta.
+                        let remaining_ms_from_purchase_at = purchase_at_in_ms
+                            .and_then(|diff| if diff <= 0 { None } else { Some(diff as u64) })
                             // Fallback: COFL's `flip` message almost never carries a
                             // `purchaseAt`, so without this the bed branch has NO timing
                             // signal and degrades to reactive clicking (which loses the
@@ -5146,6 +5460,10 @@ async fn handle_window_interaction(
                     // ~5-clicks-per-500ms throttle budget.
                     let mut recent_clicks: std::collections::VecDeque<tokio::time::Instant> =
                         std::collections::VecDeque::with_capacity(CLICK_BUDGET);
+                    // Buy clicks sent for this purchase, so a grace-period reply
+                    // can be told from one sent after bed skip's pair.
+                    let mut bed_buys_sent: u32 = 0;
+                    BED_SKIP_GRACE_REPLIES.store(0, Ordering::Relaxed);
                     loop {
                         if tokio::time::Instant::now() >= bed_deadline {
                             warn!("[AH] Bed timing: grace period did not end — giving up");
@@ -5220,20 +5538,87 @@ async fn handle_window_interaction(
                                 {
                                     recent_clicks.pop_front();
                                 }
-                                // Fire at the 20ms burst cadence, but only while we still
-                                // have throttle budget left in the current 500ms window.
-                                let cadence_ok = last_bed_click.is_none_or(|t| {
-                                    now.duration_since(t)
-                                        >= tokio::time::Duration::from_millis(click_interval_ms)
-                                });
-                                let budget_ok = recent_clicks.len() < CLICK_BUDGET;
-                                if cadence_ok && budget_ok {
-                                    debug!("[AH] Bed timing: grace period active, pre-clicking slot 31");
-                                    if *state.last_window_id.read() == window_id {
-                                        send_raw_click(bot, window_id, 31);
+                                // Bed skip: the bed still being up this long after the
+                                // pair means the pair reached Hypixel before the lift, and
+                                // its Confirm went to a window that never opened.
+                                // `skip_click_sent` stays set: if this view is bought after
+                                // all, the Confirm Purchase handler then waits for the
+                                // escrow message instead of risking a second escrow.
+                                if let Some(sent) = bed_skip_sent.take_if(|s| now >= s.settle_until)
+                                {
+                                    trip_bed_skip(
+                                        state,
+                                        &format!(
+                                            "bed still up after the pair, its Confirm went to window {} which never opened",
+                                            sent.confirm_window
+                                        ),
+                                    );
+                                }
+                                if bed_skip_plan.take_if(|p| now >= p.send_at).is_some() {
+                                    // One pair, sent no matter how it goes: later bed clicks
+                                    // are Buy-only.
+                                    if recent_clicks.len() + 2 > CLICK_BUDGET {
+                                        info!("[AH] Bed skip: no click budget left for the pair, Buy clicks only");
+                                    } else if *state.last_window_id.read() == window_id {
+                                        // No threshold from a pair that did not send.
+                                        BED_SKIP_PAIR_BUY_NTH.store(0, Ordering::Relaxed);
+                                        match send_bed_skip_pair(bot, state, window_id) {
+                                            Some((buy_sent, confirm_sent)) => {
+                                                if buy_sent {
+                                                    last_bed_click = Some(now);
+                                                    recent_clicks.push_back(now);
+                                                    bed_buys_sent += 1;
+                                                }
+                                                if confirm_sent {
+                                                    recent_clicks.push_back(now);
+                                                    let confirm_window = next_container_id(window_id);
+                                                    // Only the Nth reply on can be the
+                                                    // pair's Buy (or a click after it);
+                                                    // the N-1 before it are not.
+                                                    BED_SKIP_PAIR_BUY_NTH
+                                                        .store(bed_buys_sent, Ordering::Release);
+                                                    info!(
+                                                        "[AH] Bed skip: Buy + Confirm pair sent (confirm on window {})",
+                                                        confirm_window
+                                                    );
+                                                    bed_skip_sent = Some(BedSkipSent {
+                                                        settle_until: bed_skip_settle_after_send(
+                                                            now,
+                                                        ),
+                                                        confirm_window,
+                                                    });
+                                                } else {
+                                                    // BED_SKIP_PAIR is unset, so the
+                                                    // handler clicks this window itself.
+                                                    info!("[AH] Bed skip: the Confirm pre-click did not go out, Confirm Purchase will click it");
+                                                }
+                                            }
+                                            None => debug!(
+                                                "[AH] Bed skip: view {} no longer open, pair not sent",
+                                                window_id
+                                            ),
+                                        }
                                     }
-                                    last_bed_click = Some(now);
-                                    recent_clicks.push_back(now);
+                                } else {
+                                    // Fire at the 20ms burst cadence, but only while we still
+                                    // have throttle budget left in the current 500ms window,
+                                    // keeping two clicks of it for a bed skip pair to come.
+                                    let reserved = if bed_skip_plan.is_some() { 2 } else { 0 };
+                                    let cadence_ok = last_bed_click.is_none_or(|t| {
+                                        now.duration_since(t)
+                                            >= tokio::time::Duration::from_millis(click_interval_ms)
+                                    });
+                                    let budget_ok = recent_clicks.len() + reserved < CLICK_BUDGET;
+                                    if cadence_ok && budget_ok {
+                                        debug!("[AH] Bed timing: grace period active, pre-clicking slot 31");
+                                        if *state.last_window_id.read() == window_id
+                                            && send_raw_click(bot, window_id, 31)
+                                        {
+                                            bed_buys_sent += 1;
+                                        }
+                                        last_bed_click = Some(now);
+                                        recent_clicks.push_back(now);
+                                    }
                                 }
                             } else {
                                 debug!(
@@ -5257,8 +5642,14 @@ async fn handle_window_interaction(
                                 return;
                             }
                         }
-                        tokio::time::sleep(tokio::time::Duration::from_millis(DETECT_POLL_MS))
-                            .await;
+                        // Wake for a bed skip pair on time, not up to one poll late.
+                        let now = tokio::time::Instant::now();
+                        let poll_until = now + tokio::time::Duration::from_millis(DETECT_POLL_MS);
+                        let wake_at = match bed_skip_plan {
+                            Some(p) if p.send_at > now => p.send_at.min(poll_until),
+                            _ => poll_until,
+                        };
+                        tokio::time::sleep_until(wake_at).await;
                     }
                 } else if slot_31_kind.contains("gold_nugget") {
                     // ---- Buyable auction (SAFE: gold_nugget confirmed) ----
@@ -5359,15 +5750,23 @@ async fn handle_window_interaction(
                 // vanilla client produces. So: one click, then wait for the server
                 // to close the window.
                 let skip_was_sent = state.skip_click_sent.swap(false, Ordering::Relaxed);
+                let bed_skip_pair_sent_at = BED_SKIP_PAIR.lock().take();
                 if !skip_was_sent {
                     send_raw_click(bot, window_id, 11);
                 }
 
                 let opened_at = tokio::time::Instant::now();
-                let settle_deadline =
-                    opened_at + tokio::time::Duration::from_millis(CONFIRM_PURCHASE_SETTLE_MS);
-                let preclick_miss_at =
-                    opened_at + tokio::time::Duration::from_millis(CONFIRM_PRECLICK_MISS_MS);
+                let preclick_miss_at = confirm_miss_at(
+                    opened_at,
+                    bed_skip_pair_sent_at.map(bed_skip_pair_confirm_due),
+                );
+                // Keep the 250 ms of poll time after the miss deadline, so a pair
+                // that pushed it out can still be topped up by the one click.
+                let settle_deadline = (opened_at
+                    + tokio::time::Duration::from_millis(CONFIRM_PURCHASE_SETTLE_MS))
+                .max(
+                    preclick_miss_at + tokio::time::Duration::from_millis(CONFIRM_PRECLICK_MISS_MS),
+                );
                 let mut reactive_click_sent = !skip_was_sent;
                 while state.handlers.current_window_id() == Some(window_id)
                     && tokio::time::Instant::now() < settle_deadline
@@ -5386,6 +5785,16 @@ async fn handle_window_interaction(
                         );
                         send_raw_click(bot, window_id, 11);
                         reactive_click_sent = true;
+                        // A bed skip pair's Confirm lands one trip after it was
+                        // sent, and that wait is in `preclick_miss_at`: needing
+                        // this click means the pair's Buy was refused before the
+                        // lift, so the pair reached Hypixel before it.
+                        if bed_skip_pair_sent_at.is_some() {
+                            trip_bed_skip(
+                                state,
+                                "the pair's Confirm never landed, so the pair came before the bed lifted",
+                            );
+                        }
                     }
                     tokio::time::sleep(tokio::time::Duration::from_millis(CONFIRM_POLL_MS)).await;
                 }
@@ -10607,6 +11016,98 @@ mod tests {
         assert_eq!(super::next_container_id(100), 1);
         // Defensive: anything above 100 also restarts at 1.
         assert_eq!(super::next_container_id(255), 1);
+    }
+
+    #[test]
+    fn bed_skip_pair_goes_out_after_purchase_at_never_before() {
+        use super::{bed_skip_send_in_ms, BED_SKIP_AFTER_PURCHASE_AT_MS, BED_SKIP_MAX_AHEAD_MS};
+        assert_eq!(
+            bed_skip_send_in_ms(1_000),
+            Some(1_000 + BED_SKIP_AFTER_PURCHASE_AT_MS)
+        );
+        assert_eq!(
+            bed_skip_send_in_ms(1),
+            Some(1 + BED_SKIP_AFTER_PURCHASE_AT_MS)
+        );
+        // A bed still up at or after purchaseAt: the timestamp or this clock is
+        // off, so no Confirm pre-click is aimed with it.
+        assert_eq!(bed_skip_send_in_ms(0), None);
+        assert_eq!(bed_skip_send_in_ms(-40), None);
+        assert_eq!(bed_skip_send_in_ms(i64::MIN), None);
+        // A garbage far-future purchaseAt can't overflow the send instant.
+        assert_eq!(
+            bed_skip_send_in_ms(BED_SKIP_MAX_AHEAD_MS as i64),
+            Some(BED_SKIP_MAX_AHEAD_MS + BED_SKIP_AFTER_PURCHASE_AT_MS)
+        );
+        assert_eq!(bed_skip_send_in_ms(BED_SKIP_MAX_AHEAD_MS as i64 + 1), None);
+        assert_eq!(bed_skip_send_in_ms(i64::MAX), None);
+    }
+
+    #[test]
+    fn bed_skip_needs_purchase_at_to_agree_with_the_bed_countdown() {
+        use super::purchase_at_matches_countdown;
+        // No readable countdown does not veto.
+        assert!(purchase_at_matches_countdown(42_000, None));
+        // "0:42" with purchaseAt 42.4 s or 41.2 s away: whole-second rounding.
+        assert!(purchase_at_matches_countdown(42_400, Some(42)));
+        assert!(purchase_at_matches_countdown(41_200, Some(42)));
+        // Right at the tolerance either way.
+        assert!(purchase_at_matches_countdown(43_500, Some(42)));
+        assert!(purchase_at_matches_countdown(40_500, Some(42)));
+        // A purchaseAt (or clock) off by seconds is not trusted.
+        assert!(!purchase_at_matches_countdown(43_501, Some(42)));
+        assert!(!purchase_at_matches_countdown(10_000, Some(42)));
+        assert!(!purchase_at_matches_countdown(42_000, Some(5)));
+    }
+
+    #[test]
+    fn bed_skip_waits_two_round_trips_and_a_margin_before_calling_a_miss() {
+        use super::bed_skip_settle_ms;
+        assert_eq!(bed_skip_settle_ms(0), 1_000);
+        assert_eq!(bed_skip_settle_ms(5), 1_010);
+        assert_eq!(bed_skip_settle_ms(150), 1_300);
+        // The Confirm Purchase handler waits this out before its reactive click,
+        // so it stays near two round trips.
+        assert!(bed_skip_settle_ms(150) < 1_500);
+        assert_eq!(bed_skip_settle_ms(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn confirm_miss_waits_one_trip_for_a_bed_skip_pair_still_in_flight() {
+        use super::{
+            bed_skip_pair_confirm_due, bed_skip_settle_after_send, confirm_miss_at,
+            BED_SKIP_DEFAULT_RTT_MS, CONFIRM_PRECLICK_MISS_MS,
+        };
+        let opened = tokio::time::Instant::now();
+        let base = opened + tokio::time::Duration::from_millis(CONFIRM_PRECLICK_MISS_MS);
+        // No pair: unchanged from the nugget pre-click rule.
+        assert_eq!(confirm_miss_at(opened, None), base);
+        // The pair's Confirm rides with its refused Buy, so it is applied at
+        // most one trip after the pair was sent: the bound is exactly that,
+        // plus the miss margin, and the reactive click is held to it. Not to the
+        // trip's settle window, which is generous on purpose.
+        let sent = opened - tokio::time::Duration::from_millis(100);
+        let due = bed_skip_pair_confirm_due(sent);
+        // Never sooner than one trip plus the miss margin; a live ping only
+        // pushes it out.
+        assert!(
+            due.duration_since(sent)
+                >= tokio::time::Duration::from_millis(
+                    BED_SKIP_DEFAULT_RTT_MS + CONFIRM_PRECLICK_MISS_MS
+                )
+        );
+        assert_eq!(confirm_miss_at(opened, Some(due)), due);
+        assert!(due > opened, "a pair sent 100 ms ago can still land");
+        assert!(
+            due < bed_skip_settle_after_send(sent),
+            "the handler's bound must be tighter than the trip's settle window"
+        );
+        // Past one trip the pair has resolved either way: back to the base.
+        let old = opened - tokio::time::Duration::from_secs(30);
+        assert_eq!(
+            confirm_miss_at(opened, Some(bed_skip_pair_confirm_due(old))),
+            base
+        );
     }
 
     #[test]
