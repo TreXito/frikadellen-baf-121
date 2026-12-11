@@ -191,6 +191,17 @@ pub struct Config {
     #[serde(default, alias = "fastbuy")]
     pub skip: bool,
 
+    /// Bed skip: the `skip` pre-click for timed (grace-period) bed auctions.
+    /// When true and COFL sent a `purchaseAt`, the bot sends one Buy click plus
+    /// a Confirm click on the window it opens, in one burst, 15 ms after
+    /// `purchaseAt` by the system clock, so the bed buy finishes in the tick the
+    /// auction lifts instead of waiting a round trip for Confirm Purchase.
+    /// Needs `bedtiming` and an NTP-synced clock. If a pair ever lands before
+    /// the bed lifts, bed skip turns itself off and writes `bed_skip = false`,
+    /// so it stays off until it is turned back on by hand. Defaults to `false`.
+    #[serde(default, alias = "bedskip")]
+    pub bed_skip: bool,
+
     /// Bed-timing mode for grace-period (bed) auctions.  When enabled the bot uses
     /// the COFL `purchaseAt` timestamp to start pre-clicking the bed slot
     /// `bed_pre_click_ms` before the grace period ends, instead of waiting for the
@@ -657,6 +668,7 @@ impl Default for Config {
             enable_ah_flips: true,
             remove_drill_parts: false,
             skip: false,
+            bed_skip: false,
             bedtiming: true,
             // Timing / delays
             command_delay_ms: default_command_delay_ms(),
@@ -869,6 +881,10 @@ impl Config {
 
     pub fn skip_enabled(&self) -> bool {
         self.skip
+    }
+
+    pub fn bed_skip_enabled(&self) -> bool {
+        self.bed_skip
     }
 
     /// Returns the webhook URL only if it is non-empty.
@@ -1421,8 +1437,47 @@ proxy_credentials = "myuser:mypassword"
         let toml =
             toml::to_string_pretty(&Config::default()).expect("default config should serialize");
         assert!(
-            toml.contains("skip = false"),
+            toml.lines().any(|l| l.trim() == "skip = false"),
             "skip should appear in default config"
+        );
+    }
+
+    #[test]
+    fn bed_skip_defaults_to_false() {
+        let config = Config::default();
+        assert!(!config.bed_skip_enabled());
+        let config: Config = toml::from_str("skip = true").expect("config should parse");
+        assert!(
+            !config.bed_skip_enabled(),
+            "skip alone must not turn on bed skip"
+        );
+    }
+
+    #[test]
+    fn parses_bed_skip() {
+        let config: Config = toml::from_str("bed_skip = true").expect("config should parse");
+        assert!(config.bed_skip_enabled());
+        assert!(
+            !config.skip_enabled(),
+            "bed_skip alone must not turn on skip"
+        );
+        let config: Config = toml::from_str("bed_skip = false").expect("config should parse");
+        assert!(!config.bed_skip_enabled());
+    }
+
+    #[test]
+    fn bedskip_alias_works() {
+        let config: Config = toml::from_str("bedskip = true").expect("config should parse");
+        assert!(config.bed_skip_enabled());
+    }
+
+    #[test]
+    fn bed_skip_appears_in_default_config() {
+        let toml =
+            toml::to_string_pretty(&Config::default()).expect("default config should serialize");
+        assert!(
+            toml.lines().any(|l| l.trim() == "bed_skip = false"),
+            "bed_skip should appear in default config"
         );
     }
 

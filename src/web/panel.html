@@ -2075,6 +2075,8 @@ const CONFIG_SCHEMA = [
      help:'Gap between repeat clicks while waiting out a grace period.'},
     {key:'skip', group:'flipping', type:'bool', label:'Fast-buy (skip confirm click)',
      help:'Pre-clicks Confirm Purchase in the same burst as the buy, saving one round-trip to Hypixel.'},
+    {key:'bed_skip', group:'flipping', type:'bool', label:'Bed skip (pre-confirm timed beds)',
+     help:'Fast-buy for grace-period beds: one Buy + Confirm burst just after COFL purchaseAt. Needs bed timing and an NTP-synced clock. If a burst ever reaches Hypixel before the bed lifts it writes bed_skip = false (off until you turn it back on). Takes effect on the next bot restart.'},
     {key:'max_items_in_inventory', group:'flipping', type:'number', label:'Max flip items in inventory', min:0, max:28,
      help:'The bot switches to selling once it is holding this many flips.'},
     {key:'remove_drill_parts', group:'flipping', type:'bool', label:'Part out drills before listing', advanced:true,
