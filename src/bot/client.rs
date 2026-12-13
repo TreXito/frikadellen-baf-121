@@ -5144,6 +5144,22 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
     }
 }
 
+/// During the final confirmation wait, the server can replace the dialog
+/// with the newly listed auction. Never close an unrelated replacement.
+fn listing_close_target(handlers: &BotEventHandlers, confirm: u8, live: Option<i32>) -> Option<u8> {
+    let id = handlers.current_window_id()?;
+    if id == 0 || live != Some(i32::from(id)) {
+        return None;
+    }
+    if id == confirm {
+        return Some(id);
+    }
+    let title = handlers.current_window_title()?;
+    (id == next_container_id(confirm)
+        && BotEventHandlers::remove_color_codes(&title).trim() == "BIN Auction View")
+        .then_some(id)
+}
+
 /// Handle window interactions based on bot state and window title
 async fn handle_window_interaction(
     bot: &Client,
@@ -6583,6 +6599,7 @@ async fn handle_window_interaction(
             }
         }
         BotState::Selling => {
+            let sale = state.command_generation.load(Ordering::SeqCst);
             // Full auction creation flow matching TypeScript sellHandler.ts
             // Exact slot numbers from TypeScript: slot 15 (AH nav), slot 48 (BIN type),
             // slot 31 (price setter), slot 33 (duration), slot 29 (confirm), slot 11 (final confirm)
@@ -6926,9 +6943,25 @@ async fn handle_window_interaction(
                         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
                         click_window_slot(bot, &state.last_window_id, window_id, 11).await;
                         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-                        info!("[Auction] ===== AUCTION CREATED =====");
-                        send_raw_close(bot, window_id, &state.handlers);
-                        *state.bot_state.write() = BotState::Idle;
+                        if state.command_generation.load(Ordering::SeqCst) != sale
+                            || *state.bot_state.read() != BotState::Selling
+                            || *state.auction_step.read() != AuctionStep::FinalConfirm
+                            || state.auction_sell_aborted.load(Ordering::Relaxed)
+                        {
+                            return;
+                        }
+                        if let Some(id) =
+                            listing_close_target(&state.handlers, window_id, open_menu_id(bot))
+                        {
+                            info!("[Auction] Closing listing window {}", id);
+                            send_raw_close(bot, id, &state.handlers);
+                        }
+                        let mut current = state.bot_state.write();
+                        if *current == BotState::Selling
+                            && state.command_generation.load(Ordering::SeqCst) == sale
+                        {
+                            *current = BotState::Idle;
+                        }
                     }
                 }
                 // PriceSign step: no window interaction needed; sign handler does the work
@@ -11006,6 +11039,43 @@ mod tests {
         assert!(!super::stack_price_mismatch(1, 1));
         // missing/zero priced count is treated as 1
         assert!(!super::stack_price_mismatch(1, 0));
+    }
+
+    #[tokio::test]
+    async fn listing_cleanup_follows_confirm_to_auction_view() {
+        use super::{listing_close_target, BotEventHandlers};
+        let handlers = BotEventHandlers::new();
+        handlers
+            .handle_window_open(16, "Generic9x3", "Confirm BIN Auction")
+            .await;
+        assert_eq!(listing_close_target(&handlers, 16, Some(16)), Some(16));
+        handlers
+            .handle_window_open(17, "Generic9x6", "BIN Auction View")
+            .await;
+        assert_eq!(listing_close_target(&handlers, 16, Some(17)), Some(17));
+        handlers.handle_window_close().await;
+        assert_eq!(listing_close_target(&handlers, 16, Some(17)), None);
+    }
+
+    #[tokio::test]
+    async fn listing_cleanup_leaves_unrelated_or_stale_views_alone() {
+        use super::{listing_close_target, BotEventHandlers};
+        let handlers = BotEventHandlers::new();
+        handlers
+            .handle_window_open(17, "Generic9x6", "Manage Auctions")
+            .await;
+        assert_eq!(listing_close_target(&handlers, 16, Some(17)), None);
+        handlers
+            .handle_window_open(18, "Generic9x6", "BIN Auction View")
+            .await;
+        assert_eq!(listing_close_target(&handlers, 16, Some(18)), None);
+        handlers
+            .handle_window_open(1, "Generic9x6", "BIN Auction View")
+            .await;
+        assert_eq!(listing_close_target(&handlers, 100, Some(1)), Some(1));
+        for live in [None, Some(0), Some(2)] {
+            assert_eq!(listing_close_target(&handlers, 100, live), None);
+        }
     }
 
     #[test]
