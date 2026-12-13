@@ -1,3 +1,6 @@
+use super::menu_guard::{
+    auction_preview, next_container_id, purchase_active, Target as ClickTarget,
+};
 use anyhow::{anyhow, Result};
 use azalea::app::PluginGroup;
 use azalea::prelude::*;
@@ -129,18 +132,6 @@ const CONFIRM_POLL_MS: u64 = 5;
 /// The escrow message is the proof the pre-click landed.
 fn reactive_confirm_due(already_sent: bool, escrow_seen: bool, past_miss_deadline: bool) -> bool {
     !already_sent && !escrow_seen && past_miss_deadline
-}
-
-/// The container id Hypixel will give the next window. Hypixel numbers
-/// containers 1..=100 and wraps 100 -> 1 (measured on 79 bot logs, 37 of 37
-/// wraps), so predicting `id + 1` up to 255 sends a click for container 101,
-/// which never exists.
-fn next_container_id(window_id: u8) -> u8 {
-    if window_id >= 100 {
-        1
-    } else {
-        window_id + 1
-    }
 }
 
 /// Bed skip sends its Buy + Confirm pair this long after COFL's `purchaseAt`,
@@ -400,7 +391,7 @@ fn send_bed_skip_pair(bot: &Client, state: &BotClientState, window_id: u8) -> Op
         let buy = write_click(&mut ecs, bot.entity, window_id, 31);
         let confirm = buy
             .is_ok()
-            .then(|| write_click(&mut ecs, bot.entity, confirm_window, 11));
+            .then(|| write_target(&mut ecs, bot.entity, ClickTarget::SkipFrom(window_id)));
         if matches!(confirm, Some(Ok(_))) {
             state.skip_click_sent.store(true, Ordering::Release);
             *BED_SKIP_PAIR.lock() = Some(tokio::time::Instant::now());
@@ -793,8 +784,8 @@ fn instant_buy_on_packet(
 
     let buy = write_click(ecs, entity, window_id, 31);
     let confirm_window = next_container_id(window_id);
-    let pre_click =
-        (state.skip && buy.is_ok()).then(|| write_click(ecs, entity, confirm_window, 11));
+    let pre_click = (state.skip && buy.is_ok())
+        .then(|| write_target(ecs, entity, ClickTarget::SkipFrom(window_id)));
     if buy.is_err() {
         // Let the fallback paths try: nothing went out.
         state.fast_buy_clicked.store(false, Ordering::Release);
@@ -3621,7 +3612,18 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     // Common to both paths: abort current flow.
                     state.auction_sell_aborted.store(true, Ordering::Relaxed);
                     let window_id = *state.last_window_id.read();
-                    if window_id > 0 {
+                    let preview = bot
+                        .component::<azalea::entity::inventory::Inventory>()
+                        .ok()
+                        .is_some_and(|inv| {
+                            inv.id == i32::from(window_id)
+                                && inv.container_menu_title.as_ref().is_some_and(|title| {
+                                    auction_preview(
+                                        &state.handlers.parse_window_title(&title.to_string()),
+                                    )
+                                })
+                        });
+                    if window_id > 0 && preview {
                         // Click slot 13 (auction preview slot) to explicitly remove
                         // the stuck item before closing.  Simply closing the window
                         // does NOT always clear Hypixel's internal auction-slot state,
@@ -3781,6 +3783,8 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         let shared_window_id = state.last_window_id.clone();
                         let bot_state = state.bot_state.clone();
                         let spam_flag = state.grace_period_spam_active.clone();
+                        let commands = state.command_generation.clone();
+                        let generation = commands.load(Ordering::SeqCst);
                         let click_interval_ms = state.bed_spam_click_delay.max(1);
                         info!(
                             "[AH] Grace period detected — starting bed spam ({} ms interval)",
@@ -3802,21 +3806,19 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                                     );
                                     break;
                                 }
-                                let current_kind = {
-                                    let menu =
-                                        bot_clone.menu().expect("client inventory unavailable");
-                                    let slots = menu.slots();
-                                    slots
-                                        .get(31)
-                                        .map(|s| {
-                                            if s.is_empty() {
-                                                "air".to_string()
-                                            } else {
-                                                s.kind().to_string().to_lowercase()
-                                            }
-                                        })
-                                        .unwrap_or_else(|| "air".to_string())
+                                let Some((id, current_kind)) = open_menu_slot_kind(&bot_clone, 31)
+                                else {
+                                    break;
                                 };
+                                if id != i32::from(window_id)
+                                    || !purchase_active(
+                                        generation,
+                                        commands.load(Ordering::SeqCst),
+                                        *bot_state.read() == BotState::Purchasing,
+                                    )
+                                {
+                                    break;
+                                }
                                 if current_kind.contains("air") {
                                     info!("[AH] Grace period spam: window closed");
                                     *bot_state.write() = BotState::Idle;
@@ -4618,7 +4620,10 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
 
     // Increment the command generation counter so the GUI watchdog knows a new
     // command has started and should not auto-close windows from a previous command.
-    state.command_generation.fetch_add(1, Ordering::SeqCst);
+    let generation = state
+        .command_generation
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
     // A purchase arms the in-frame buy click below; any newer command ends it.
     state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
 
@@ -4744,7 +4749,11 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                     fast_state.window_open_notify.notified().await;
 
                     // Verify we're still purchasing (could have been aborted).
-                    if *fast_state.bot_state.read() != BotState::Purchasing {
+                    if !purchase_active(
+                        generation,
+                        fast_state.command_generation.load(Ordering::SeqCst),
+                        *fast_state.bot_state.read() == BotState::Purchasing,
+                    ) {
                         return;
                     }
 
@@ -4790,18 +4799,13 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                         let mut kind;
                         loop {
                             let notified = fast_state.slot_data_notify.notified();
-                            let menu = fast_bot.menu().expect("client inventory unavailable");
-                            let slots = menu.slots();
-                            kind = slots
-                                .get(31)
-                                .map(|s| {
-                                    if s.is_empty() {
-                                        "air".to_string()
-                                    } else {
-                                        s.kind().to_string().to_lowercase()
-                                    }
-                                })
-                                .unwrap_or_else(|| "air".to_string());
+                            let Some((id, item)) = open_menu_slot_kind(&fast_bot, 31) else {
+                                return;
+                            };
+                            if id != i32::from(window_id) {
+                                return;
+                            }
+                            kind = item;
                             if kind != "air" || tokio::time::Instant::now() >= poll_deadline {
                                 break;
                             }
@@ -4814,7 +4818,13 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                         kind
                     };
 
-                    if !slot_31_kind.contains("gold_nugget") {
+                    if !slot_31_kind.contains("gold_nugget")
+                        || !purchase_active(
+                            generation,
+                            fast_state.command_generation.load(Ordering::SeqCst),
+                            *fast_state.bot_state.read() == BotState::Purchasing,
+                        )
+                    {
                         // Not a buyable auction (bed, potato, feather, etc.).
                         // Only gold_nugget is the real, server-sent buy button, so
                         // we send NEITHER the buy click NOR the skip pre-click unless
@@ -4845,24 +4855,35 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                         );
                     }
 
-                    // Buy click on the confirmed window/slot 31.
-                    send_raw_click(&fast_bot, window_id, 31);
-
-                    if fast_state.skip {
-                        // Same-burst pre-click. The gold_nugget is confirmed present,
-                        // so the buy click deterministically opens the confirm window;
-                        // if it isn't open in time the Confirm Purchase handler clicks
-                        // when it actually opens.
-                        let next_wid = next_container_id(window_id);
-                        info!("[AH] Fast-path skip: pre-clicking confirm slot 11 on window {} (same burst)", next_wid);
-                        // Only claim the pre-click happened if the spacing floor let it
-                        // out; otherwise the Confirm Purchase handler must click itself.
-                        let pre_clicked = send_raw_click(&fast_bot, next_wid, 11);
-                        fast_state
-                            .skip_click_sent
-                            .store(pre_clicked, Ordering::Relaxed);
-                    } else {
-                        info!("[AH] Fast-path: gold_nugget confirmed — buy click sent");
+                    // Keep the buy and optional pre-click in one ECS snapshot.
+                    let (buy, confirm) = {
+                        let mut ecs = fast_bot.ecs.write();
+                        if fast_state.command_generation.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
+                        let buy = write_click(&mut ecs, fast_bot.entity, window_id, 31);
+                        let confirm = (fast_state.skip && buy.is_ok()).then(|| {
+                            write_target(
+                                &mut ecs,
+                                fast_bot.entity,
+                                ClickTarget::SkipFrom(window_id),
+                            )
+                        });
+                        if fast_state.command_generation.load(Ordering::SeqCst) == generation {
+                            if buy.is_err() {
+                                fast_state.fast_buy_clicked.store(false, Ordering::Release);
+                            }
+                            if fast_state.skip {
+                                fast_state
+                                    .skip_click_sent
+                                    .store(matches!(confirm, Some(Ok(_))), Ordering::Release);
+                            }
+                        }
+                        (buy, confirm)
+                    };
+                    report_click(window_id, 31, buy);
+                    if let Some(result) = confirm {
+                        report_click(next_container_id(window_id), 11, result);
                     }
                 });
             }
@@ -9613,6 +9634,8 @@ fn send_raw_click(bot: &Client, window_id: u8, slot: i16) -> bool {
 /// Why [`write_click`] did not send a click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClickNotSent {
+    StaleMenu,
+    WriteFailed,
     /// The opt-in spacing floor suppressed it.
     Gated,
     /// The connection is not in the game protocol state.
@@ -9635,10 +9658,23 @@ fn write_click(
     window_id: u8,
     slot: i16,
 ) -> Result<u32, ClickNotSent> {
+    write_target(ecs, entity, ClickTarget::Open(window_id, slot))
+}
+
+fn write_target(
+    ecs: &mut bevy_ecs::world::World,
+    entity: bevy_ecs::entity::Entity,
+    target: ClickTarget,
+) -> Result<u32, ClickNotSent> {
     use azalea_client::local_player::WorldHolder;
     use azalea_protocol::packets::game::s_container_click::{
         HashedStack, ServerboundContainerClick,
     };
+
+    let open = ecs
+        .get::<azalea::entity::inventory::Inventory>(entity)
+        .map(|inv| inv.id);
+    let (window_id, slot) = target.resolve(open).ok_or(ClickNotSent::StaleMenu)?;
 
     // Before the gate and the prediction, so a click that cannot go out
     // neither counts as sent nor moves the predicted slots.
@@ -9704,6 +9740,7 @@ fn write_click(
             "raw click write failed (window {} slot {}): {e}",
             window_id, slot
         );
+        return Err(ClickNotSent::WriteFailed);
     }
     Ok(echoed_state_id)
 }
@@ -9720,6 +9757,11 @@ fn report_click(window_id: u8, slot: i16, result: Result<u32, ClickNotSent>) -> 
             );
             true
         }
+        Err(ClickNotSent::StaleMenu) => {
+            debug!("Dropped stale click on window {} slot {}", window_id, slot);
+            false
+        }
+        Err(ClickNotSent::WriteFailed) => false,
         // click_gate already logged it.
         Err(ClickNotSent::Gated) => false,
         Err(ClickNotSent::NotInGame) => {
@@ -10908,6 +10950,30 @@ mod tests {
         assert_eq!(
             dog.observe(Some(Configuration), at(79)),
             ConfigStall::Waiting
+        );
+    }
+
+    #[test]
+    fn menu_guard_rejects_old_buy_before_touching_connection() {
+        use super::{write_click, ClickNotSent};
+        use azalea::entity::inventory::Inventory;
+        let mut world = bevy_ecs::world::World::new();
+        let entity = world.spawn(Inventory::default()).id();
+        world.get_mut::<Inventory>(entity).unwrap().id = 22;
+        // A valid request reaches the connection check in this offline fixture.
+        assert_eq!(
+            write_click(&mut world, entity, 22, 31),
+            Err(ClickNotSent::Unavailable)
+        );
+        world.get_mut::<Inventory>(entity).unwrap().id = 23;
+        assert_eq!(
+            write_click(&mut world, entity, 22, 31),
+            Err(ClickNotSent::StaleMenu)
+        );
+        world.entity_mut(entity).remove::<Inventory>();
+        assert_eq!(
+            write_click(&mut world, entity, 22, 31),
+            Err(ClickNotSent::StaleMenu)
         );
     }
 
