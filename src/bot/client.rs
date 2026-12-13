@@ -1,5 +1,5 @@
 use super::menu_guard::{
-    auction_preview, next_container_id, purchase_active, Target as ClickTarget,
+    auction_preview, next_container_id, purchase_active, BuyClaim, Target as ClickTarget,
 };
 use anyhow::{anyhow, Result};
 use azalea::app::PluginGroup;
@@ -720,7 +720,7 @@ fn instant_buy_step(
 ///
 /// Same gates as the fast path: a purchase armed it, the first window to open
 /// is an "Auction View", the first item in slot 31 is a gold_nugget, and
-/// `fast_buy_clicked` is claimed before any click. Anything else disarms it and
+/// the buy claim is taken before any click. Anything else disarms it and
 /// leaves the window to the Event::Packet handlers (bed timing, potato,
 /// feather). Locks shared with tokio tasks are only tried, never waited on: a
 /// task can hold one while it waits for this frame's ECS lock.
@@ -730,6 +730,7 @@ fn instant_buy_on_packet(
     entity: bevy_ecs::entity::Entity,
     packet: &ClientboundGamePacket,
 ) {
+    let purchase = state.buy_claim.current();
     let stage = state.instant_buy.load(Ordering::Acquire);
     let purchasing = || {
         state
@@ -778,7 +779,7 @@ fn instant_buy_on_packet(
     if !slot_31.contains("gold_nugget") || !purchasing() {
         return;
     }
-    if state.fast_buy_clicked.swap(true, Ordering::AcqRel) {
+    if !state.buy_claim.claim(purchase) {
         return;
     }
 
@@ -788,7 +789,7 @@ fn instant_buy_on_packet(
         .then(|| write_target(ecs, entity, ClickTarget::SkipFrom(window_id)));
     if buy.is_err() {
         // Let the fallback paths try: nothing went out.
-        state.fast_buy_clicked.store(false, Ordering::Release);
+        state.buy_claim.release(purchase);
     }
     if state.skip {
         state
@@ -1226,7 +1227,7 @@ impl BotClient {
             bed_timing_active: Arc::new(AtomicBool::new(false)),
             skip_click_sent: Arc::new(AtomicBool::new(false)),
             escrow_seen: Arc::new(AtomicBool::new(false)),
-            fast_buy_clicked: Arc::new(AtomicBool::new(false)),
+            buy_claim: Arc::new(BuyClaim::default()),
             instant_buy: Arc::new(AtomicI32::new(INSTANT_BUY_OFF)),
             slot_data_notify: Arc::new(tokio::sync::Notify::new()),
             window_open_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1999,11 +2000,8 @@ pub struct BotClientState {
     /// the window is still open, or Hypixel runs a second escrow on the same
     /// auction. Cleared at the start of each purchase.
     pub escrow_seen: Arc<AtomicBool>,
-    /// Set when the fast-path purchase task (spawned in execute_command, triggered
-    /// by the ECS observer's window_open_notify) has already sent the buy-click
-    /// and skip-click.  The Event::Packet handle_window_interaction checks this
-    /// to avoid sending duplicate clicks.  Reset at the start of each purchase.
-    pub fast_buy_clicked: Arc<AtomicBool>,
+    /// One shared claim per purchase across the packet, observer and fallback paths.
+    buy_claim: Arc<BuyClaim>,
     /// Stage of the in-frame buy click for the purchase in flight
     /// ([`INSTANT_BUY_OFF`], [`INSTANT_BUY_AWAIT_VIEW`], or the auction view's
     /// container id while slot 31 is still empty). See [`instant_buy_on_packet`].
@@ -2182,7 +2180,7 @@ impl Default for BotClientState {
             bed_timing_active: Arc::new(AtomicBool::new(false)),
             skip_click_sent: Arc::new(AtomicBool::new(false)),
             escrow_seen: Arc::new(AtomicBool::new(false)),
-            fast_buy_clicked: Arc::new(AtomicBool::new(false)),
+            buy_claim: Arc::new(BuyClaim::default()),
             instant_buy: Arc::new(AtomicI32::new(INSTANT_BUY_OFF)),
             slot_data_notify: Arc::new(tokio::sync::Notify::new()),
             window_open_notify: Arc::new(tokio::sync::Notify::new()),
@@ -4703,8 +4701,8 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // bed (grace-period) and bedtiming mode is enabled.
             *state.pending_purchase_at_ms.write() = flip.purchase_at_ms;
 
-            // Reset fast-buy flag before setting state to Purchasing.
-            state.fast_buy_clicked.store(false, Ordering::Relaxed);
+            // Start a fresh claim before setting state to Purchasing.
+            let purchase = state.buy_claim.begin();
             state.escrow_seen.store(false, Ordering::Relaxed);
             // No pre-click is out for this purchase yet. A `true` left by an
             // earlier one whose Confirm window never opened (an early bed skip
@@ -4723,7 +4721,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
 
             // ---- Fast-path purchase task ----
             // Fallback for the in-frame click (`instant_buy_on_packet`), which
-            // normally claims `fast_buy_clicked` first, in the frame that
+            // normally takes the buy claim first, in the frame that
             // delivers slot 31. This task then finds the claim and stops.
             // Spawn a task that waits on the ECS observer's window_open_notify
             // (fires during apply_deferred, 20-70ms BEFORE Event::Packet delivers
@@ -4838,8 +4836,8 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                     // code only set it after both clicks went out, so the fallback
                     // often fired too and the buy click and the skip pre-click were
                     // each sent twice (110 of 195 confirm windows on one account).
-                    if fast_state.fast_buy_clicked.swap(true, Ordering::AcqRel) {
-                        debug!("[AH] Fast-path: fallback already sent the buy click");
+                    if !fast_state.buy_claim.claim(purchase) {
+                        debug!("[AH] Fast-path: stale or already claimed purchase");
                         return;
                     }
 
@@ -4871,7 +4869,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                         });
                         if fast_state.command_generation.load(Ordering::SeqCst) == generation {
                             if buy.is_err() {
-                                fast_state.fast_buy_clicked.store(false, Ordering::Release);
+                                fast_state.buy_claim.release(purchase);
                             }
                             if fast_state.skip {
                                 fast_state
@@ -5172,6 +5170,7 @@ async fn handle_window_interaction(
     window_id: u8,
     window_title: &str,
 ) {
+    let mut purchase = state.buy_claim.current();
     // Cache auction data whenever "My Auctions" / "Manage Auctions" opens,
     // regardless of bot state, so the web panel always has fresh data.
     if is_my_auctions_window_title(window_title) {
@@ -5213,6 +5212,7 @@ async fn handle_window_interaction(
         );
     }
     if manual_view {
+        purchase = state.buy_claim.begin();
         info!(
             "[AH] Auto-buy: '{}' opened while {:?} — running buy flow on manually-opened auction",
             window_title, bot_state
@@ -5224,7 +5224,6 @@ async fn handle_window_interaction(
         *state.purchase_start_time.write() = None;
         *state.pending_purchase_at_ms.write() = None;
         *state.last_buy_via_bed.write() = None;
-        state.fast_buy_clicked.store(false, Ordering::Relaxed);
         state.escrow_seen.store(false, Ordering::Relaxed);
         state.skip_click_sent.store(false, Ordering::Relaxed);
         reset_bed_skip_before_purchase();
@@ -5678,10 +5677,8 @@ async fn handle_window_interaction(
                     // in execute_command, triggered by the ECS observer) claims the
                     // same flag before it clicks, so exactly one of the two paths
                     // sends the buy click and the skip pre-click.
-                    if state.fast_buy_clicked.swap(true, Ordering::AcqRel) {
-                        info!(
-                            "[AH] Fast-path already sent buy click — skipping Event::Packet click"
-                        );
+                    if !state.buy_claim.claim(purchase) {
+                        info!("[AH] Skipping fallback for a stale or already claimed purchase");
                     } else {
                         // Fallback: fast path did not fire (e.g. window was not
                         // BIN Auction View, or the observer didn't trigger).

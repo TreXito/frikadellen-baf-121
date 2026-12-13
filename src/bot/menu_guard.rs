@@ -1,3 +1,45 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Even values identify purchases. The low bit records the claim, so a
+/// delayed worker cannot claim or release a different purchase.
+#[derive(Default)]
+pub(super) struct BuyClaim(AtomicU64);
+
+#[derive(Clone, Copy)]
+pub(super) struct Purchase(u64);
+
+impl BuyClaim {
+    pub(super) fn begin(&self) -> Purchase {
+        let mut old = self.0.load(Ordering::Acquire);
+        loop {
+            let next = (old & !1).wrapping_add(2);
+            match self
+                .0
+                .compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Purchase(next),
+                Err(current) => old = current,
+            }
+        }
+    }
+
+    pub(super) fn current(&self) -> Purchase {
+        Purchase(self.0.load(Ordering::Acquire) & !1)
+    }
+
+    pub(super) fn claim(&self, Purchase(id): Purchase) -> bool {
+        self.0
+            .compare_exchange(id, id | 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(super) fn release(&self, Purchase(id): Purchase) {
+        let _ = self
+            .0
+            .compare_exchange(id | 1, id, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
 /// The inventory that must still be open when the click is queued.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Target {
@@ -44,6 +86,29 @@ pub(super) fn next_container_id(window_id: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_worker_cannot_claim_next_purchase() {
+        let claim = BuyClaim::default();
+        let old = claim.begin();
+        let new = claim.begin();
+        assert!(!claim.claim(old));
+        assert!(claim.claim(new));
+        assert!(!claim.claim(claim.current()));
+    }
+
+    #[test]
+    fn failed_write_can_release_only_its_own_purchase() {
+        let claim = BuyClaim::default();
+        let old = claim.begin();
+        assert!(claim.claim(old));
+        let new = claim.begin();
+        assert!(claim.claim(new));
+        claim.release(old);
+        assert!(!claim.claim(new));
+        claim.release(new);
+        assert!(claim.claim(new));
+    }
 
     #[test]
     fn old_buy_after_open_23() {
