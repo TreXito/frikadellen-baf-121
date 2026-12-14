@@ -63,10 +63,17 @@ impl BotEventHandlers {
             window_id, window_type, title
         );
 
-        *self.current_window_id.write() = Some(window_id);
-        *self.current_window_title.write() = Some(title.to_string());
-        *self.current_window_type.write() = Some(Self::classify_window(title));
-        *self.last_window_id.write() = window_id;
+        // Take all four tracking locks together, in the same order as
+        // `clear_window_tracking` and `claim_window_close`, so a concurrent
+        // close cannot clear half of a freshly opened window's state.
+        let mut tracked_id = self.current_window_id.write();
+        let mut tracked_title = self.current_window_title.write();
+        let mut tracked_type = self.current_window_type.write();
+        let mut last_id = self.last_window_id.write();
+        *tracked_id = Some(window_id);
+        *tracked_title = Some(title.to_string());
+        *tracked_type = Some(Self::classify_window(title));
+        *last_id = window_id;
     }
 
     /// Handle window close event
@@ -87,14 +94,45 @@ impl BotEventHandlers {
     /// `handle_window_close()` which also calls this method, so a duplicate
     /// clear is harmless.
     pub fn clear_window_tracking(&self) {
-        *self.current_window_id.write() = None;
-        *self.current_window_title.write() = None;
-        *self.current_window_type.write() = None;
+        let mut tracked_id = self.current_window_id.write();
+        let mut tracked_title = self.current_window_title.write();
+        let mut tracked_type = self.current_window_type.write();
+        let mut last_id = self.last_window_id.write();
+        *tracked_id = None;
+        *tracked_title = None;
+        *tracked_type = None;
         // 0 = "no container open" (0 is the player's own inventory, which every
         // click guard treats as always-valid).  Resetting it here is what makes the
         // `click_window_slot` stale-guard able to refuse a click into a container
         // that has already been destroyed.
-        *self.last_window_id.write() = 0;
+        *last_id = 0;
+    }
+
+    /// Atomically claim the close of `window_id`.
+    ///
+    /// Returns `true` only for the caller that finds `window_id` still tracked
+    /// as open. The same critical section clears all window tracking, so two
+    /// callers racing to close the same window cannot both pass the guard and
+    /// write a `ContainerClose`. On 2026-12-14 16:21:18.679/.680 the Slot-31
+    /// non-purchasable handler and `SafeClose` both passed the old
+    /// check-then-clear guard 0.5 ms apart and sent window 54's close twice, a
+    /// packet a vanilla client never produces. A caller for any other id gets
+    /// `false` and leaves the tracked window untouched.
+    ///
+    /// Lock order is id, title, type, last_window_id everywhere in this module.
+    pub fn claim_window_close(&self, window_id: u8) -> bool {
+        let mut tracked_id = self.current_window_id.write();
+        let mut tracked_title = self.current_window_title.write();
+        let mut tracked_type = self.current_window_type.write();
+        let mut last_id = self.last_window_id.write();
+        if *tracked_id != Some(window_id) {
+            return false;
+        }
+        *tracked_id = None;
+        *tracked_title = None;
+        *tracked_type = None;
+        *last_id = 0;
+        true
     }
 
     /// Handle chat message
@@ -551,5 +589,68 @@ mod tests {
         handlers.clear_window_tracking();
         assert_eq!(*last_window_id.read(), 0);
         assert_eq!(handlers.current_window_id(), None);
+    }
+
+    /// Regression: 2026-12-14 16:21:18.679/.680. The Slot-31 non-purchasable
+    /// handler and SafeClose both checked `current_window_id()` and cleared
+    /// tracking afterwards, so both passed the guard and two `ContainerClose`
+    /// packets for window 54 went out 1.1 ms apart. `claim_window_close` makes
+    /// the check and the clear one atomic step; only one caller may win.
+    #[tokio::test]
+    async fn claim_window_close_lets_only_one_concurrent_caller_win() {
+        let last_window_id = Arc::new(RwLock::new(0u8));
+        let handlers = Arc::new(BotEventHandlers::with_shared_window_id(
+            last_window_id.clone(),
+        ));
+        handlers
+            .handle_window_open(54, "Generic9x6", "BIN Auction View")
+            .await;
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let handlers = handlers.clone();
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                handlers.claim_window_close(54)
+            }));
+        }
+        let winners = threads
+            .into_iter()
+            .map(|t| t.join().expect("claim thread panicked"))
+            .filter(|won| *won)
+            .count();
+
+        assert_eq!(
+            winners, 1,
+            "exactly one caller may send the close for an open window"
+        );
+        assert_eq!(handlers.current_window_id(), None);
+        assert_eq!(*last_window_id.read(), 0);
+    }
+
+    #[tokio::test]
+    async fn claim_window_close_leaves_a_different_open_window_tracked() {
+        let last_window_id = Arc::new(RwLock::new(0u8));
+        let handlers = BotEventHandlers::with_shared_window_id(last_window_id.clone());
+        handlers
+            .handle_window_open(54, "Generic9x6", "BIN Auction View")
+            .await;
+
+        assert!(!handlers.claim_window_close(55));
+        assert_eq!(handlers.current_window_id(), Some(54));
+        assert_eq!(
+            handlers.current_window_title().as_deref(),
+            Some("BIN Auction View")
+        );
+        assert_eq!(*last_window_id.read(), 54);
+
+        assert!(handlers.claim_window_close(54));
+        assert!(!handlers.claim_window_close(54));
+        assert_eq!(handlers.current_window_id(), None);
+        assert_eq!(handlers.current_window_title(), None);
+        assert!(handlers.current_window_type().is_none());
+        assert_eq!(*last_window_id.read(), 0);
     }
 }
