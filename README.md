@@ -382,7 +382,7 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 | `bed_pre_click_ms` | integer | `30` | How many ms before the COFL `purchaseAt` deadline to start clicking (used with bedtiming) |
 | `bedtiming` | boolean | `true` | Use COFL `purchaseAt` timing to pre-click grace-period (bed) auctions. Enabled by default. (Formerly `freemoney`.) |
 | `skip` | boolean | `false` | Fast-buy: pre-click the Confirm Purchase button in the same packet burst as the buy click (alias: `fastbuy`) |
-| `bed_skip` | boolean | `false` | Pre-confirm timed beds at `purchaseAt + 15 ms`. Requires `bedtiming` and a fresh local `chronyc -n -c tracking` report with estimated error at most 5 ms. Missing Chrony, stale data or a clock jump uses ordinary bed timing for that auction. A suspected miss after sending disables the setting. Alias `bedskip`. |
+| `bed_skip` | boolean | `false` | Pre-confirm timed beds at `purchaseAt + 15 ms`. Requires `bedtiming` and local Chrony with estimated error at most 5 ms. The bot checks `chronyc -n -c tracking` at startup and every 30 seconds. A failed check, a reading aged 31 seconds or more, or a clock jump triggers ordinary bed timing. A suspected miss after sending disables the setting. Alias `bedskip`. |
 
 ### Auction House
 

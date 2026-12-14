@@ -4,6 +4,9 @@ use tokio::time::Instant;
 
 const MAX_ERROR_SECONDS: f64 = 0.005;
 const MAX_STEP: Duration = Duration::from_millis(2);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+// Allow the next probe to complete before expiring the previous reading.
+const MAX_SAMPLE_AGE: Duration = REFRESH_INTERVAL.saturating_add(Duration::from_secs(1));
 static SAMPLE: RwLock<Option<Reading>> = RwLock::new(None);
 
 #[derive(Clone, Copy, Debug)]
@@ -31,8 +34,7 @@ impl Reading {
 
     pub fn verified(self, sample: Option<Self>) -> bool {
         sample.is_some_and(|s| {
-            self.consistent_with(s)
-                && self.monotonic.duration_since(s.monotonic) < Duration::from_secs(2)
+            self.consistent_with(s) && self.monotonic.duration_since(s.monotonic) < MAX_SAMPLE_AGE
         })
     }
 }
@@ -66,7 +68,10 @@ pub(super) fn start() {
     START.call_once(|| {
         tokio::spawn(async {
             let mut last_status = None;
+            let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
+            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
+                refresh.tick().await;
                 let reading = probe().await;
                 *SAMPLE.write() = reading;
                 let healthy = reading.is_some();
@@ -78,7 +83,6 @@ pub(super) fn start() {
                     }
                     last_status = Some(healthy);
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
     });

@@ -11151,11 +11151,18 @@ mod tests {
         assert!(plan.allows_pair(due, Some(start), false));
         assert!(!plan.allows_pair(due, None, false));
         assert!(!plan.allows_pair(due, Some(start), true));
+        let at_refresh = Reading {
+            wall: start.wall + Duration::from_secs(30),
+            monotonic: start.monotonic + Duration::from_secs(30),
+        };
+        assert!(plan.allows_pair(at_refresh, Some(start), false));
+        assert!(!plan.allows_pair(at_refresh, None, false));
         let stale = Reading {
-            wall: due.wall + second,
-            monotonic: due.monotonic + second,
+            wall: at_refresh.wall + second,
+            monotonic: at_refresh.monotonic + second,
         };
         assert!(!plan.allows_pair(stale, Some(start), false));
+        assert!(plan.allows_pair(stale, Some(at_refresh), false));
         for wall in [
             due.wall + Duration::from_millis(3),
             due.wall - Duration::from_millis(1),
