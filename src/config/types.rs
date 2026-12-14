@@ -196,7 +196,7 @@ pub struct Config {
     /// a Confirm click on the window it opens, in one burst, 15 ms after
     /// `purchaseAt` by the system clock, so the bed buy finishes in the tick the
     /// auction lifts instead of waiting a round trip for Confirm Purchase.
-    /// Needs `bedtiming` and an NTP-synced clock. If a pair ever lands before
+    /// Needs `bedtiming` and a verified Chrony clock. If a pair lands before
     /// the bed lifts, bed skip turns itself off and writes `bed_skip = false`,
     /// so it stays off until it is turned back on by hand. Defaults to `false`.
     #[serde(default, alias = "bedskip")]

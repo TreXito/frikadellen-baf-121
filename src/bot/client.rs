@@ -1,3 +1,4 @@
+use super::bed_skip_clock::{self, Reading};
 use anyhow::{anyhow, Result};
 use azalea::app::PluginGroup;
 use azalea::prelude::*;
@@ -214,7 +215,7 @@ fn trip_bed_skip(state: &BotClientState, why: &str) {
         why
     );
     let _ = state.event_tx.send(BotEvent::ChatMessage(
-        "\u{00A7}f[\u{00A7}4BAF\u{00A7}f]: \u{00A7}cBed skip turned itself off: a Buy + Confirm pair reached Hypixel before the bed lifted. Check the system clock (NTP), then turn bed_skip back on.".to_string(),
+        "\u{00A7}f[\u{00A7}4BAF\u{00A7}f]: \u{00A7}cBed skip paused after a suspected timing miss. Check the logs and chronyc tracking before re-enabling.".to_string(),
     ));
 }
 
@@ -314,6 +315,8 @@ fn bed_skip_settle_ms(rtt_ms: u64) -> u64 {
 /// When bed skip sends the Buy + Confirm pair for one timed bed.
 #[derive(Debug, Clone, Copy)]
 struct BedSkipPlan {
+    planned_at: Reading,
+    target: std::time::SystemTime,
     send_at: tokio::time::Instant,
 }
 
@@ -326,11 +329,18 @@ struct BedSkipSent {
 
 /// Plan bed skip's pair for the bed in slot 31 of the open view. `None` means
 /// Buy-only bed clicks, exactly as without bed skip.
-fn plan_bed_skip(bot: &Client, purchase_at_in_ms: Option<i64>) -> Option<BedSkipPlan> {
+fn plan_bed_skip(
+    bot: &Client,
+    purchase_at_in_ms: Option<i64>,
+    planned_at: Reading,
+) -> Option<BedSkipPlan> {
     use azalea::entity::inventory::Inventory;
 
     if BED_SKIP_TRIPPED.load(Ordering::Relaxed) {
         info!("[AH] Bed skip: off until restart after an early pair, Buy clicks only");
+        return None;
+    }
+    if !planned_at.verified(bed_skip_clock::sample()) {
         return None;
     }
     let Some(diff) = purchase_at_in_ms else {
@@ -369,33 +379,51 @@ fn plan_bed_skip(bot: &Client, purchase_at_in_ms: Option<i64>) -> Option<BedSkip
         "[AH] Bed skip: Buy + Confirm pair in {}ms ({}ms after purchaseAt)",
         send_in_ms, BED_SKIP_AFTER_PURCHASE_AT_MS
     );
-    // Measured from this instant, a few hundred microseconds after the
-    // SystemTime::now() the offset came from. Nothing between here and the send
-    // moves the target.
+    let delay = tokio::time::Duration::from_millis(send_in_ms);
     Some(BedSkipPlan {
-        send_at: tokio::time::Instant::now() + tokio::time::Duration::from_millis(send_in_ms),
+        planned_at,
+        target: planned_at.wall + delay,
+        send_at: planned_at.monotonic + delay,
     })
 }
 
-/// Send bed skip's Buy click on slot 31 and its Confirm click on the window
-/// that Buy opens, under one borrow of the world, like the in-frame nugget
-/// skip: both reach Hypixel in one flush and are handled in one tick.
-///
-/// Returns `None`, with nothing sent, when the auction view is no longer the
-/// open container. azalea moves `Inventory::id` to a new window inside the
-/// OpenScreen packet handler, before it queues the `Event::Packet` that starts
-/// the Confirm Purchase handler. So while this holds the world lock and the
-/// view is still open, that handler has not started, and it reads the
-/// `skip_click_sent` set here: it never adds a second confirm click to this
-/// pair's. Otherwise `(buy sent, confirm sent)`.
-fn send_bed_skip_pair(bot: &Client, state: &BotClientState, window_id: u8) -> Option<(bool, bool)> {
+enum PairOutcome {
+    ViewChanged,
+    ClockRejected,
+    Attempted { buy_sent: bool, confirm_sent: bool },
+}
+
+impl BedSkipPlan {
+    fn allows_pair(self, now: Reading, sample: Option<Reading>, tripped: bool) -> bool {
+        !tripped
+            && now.verified(sample)
+            && now.consistent_with(self.planned_at)
+            && now.monotonic >= self.send_at
+            && now.wall >= self.target
+    }
+}
+
+fn send_bed_skip_pair(
+    bot: &Client,
+    state: &BotClientState,
+    window_id: u8,
+    plan: BedSkipPlan,
+) -> PairOutcome {
     use azalea::entity::inventory::Inventory;
 
     let confirm_window = next_container_id(window_id);
     let (buy, confirm) = {
         let mut ecs = bot.ecs.write();
         if ecs.get::<Inventory>(bot.entity).map(|inv| inv.id) != Some(window_id as i32) {
-            return None;
+            return PairOutcome::ViewChanged;
+        }
+        let sample = bed_skip_clock::sample();
+        if !plan.allows_pair(
+            Reading::now(),
+            sample,
+            BED_SKIP_TRIPPED.load(Ordering::Acquire),
+        ) {
+            return PairOutcome::ClockRejected;
         }
         let buy = write_click(&mut ecs, bot.entity, window_id, 31);
         let confirm = buy
@@ -409,7 +437,10 @@ fn send_bed_skip_pair(bot: &Client, state: &BotClientState, window_id: u8) -> Op
     };
     let buy_sent = report_click(window_id, 31, buy);
     let confirm_sent = confirm.is_some_and(|c| report_click(confirm_window, 11, c));
-    Some((buy_sent, confirm_sent))
+    PairOutcome::Attempted {
+        buy_sent,
+        confirm_sent,
+    }
 }
 
 /// How long a hand-sent `/viewauction` arms the Idle auto-buy. Hypixel opens
@@ -1186,6 +1217,9 @@ impl BotClient {
             .map_err(|e| anyhow!("Failed to authenticate with Microsoft: {}", e))?;
 
         info!("Microsoft authentication successful");
+        if self.bedtiming && self.bed_skip {
+            super::bed_skip_clock::start();
+        }
 
         // Create the handler state
         let handler_state = BotClientState {
@@ -5378,20 +5412,22 @@ async fn handle_window_interaction(
                             state.bed_pre_click_ms
                         };
                         // Signed ms from now until COFL's purchaseAt.
+                        let planned_at = Reading::now();
                         let purchase_at_in_ms: Option<i64> = state
                             .pending_purchase_at_ms
                             .read()
                             .and_then(|purchase_at_ms| {
-                                let now_ms = std::time::SystemTime::now()
+                                let now_ms = planned_at
+                                    .wall
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .ok()
                                     .map(|d| d.as_millis() as i64)?;
-                                Some(purchase_at_ms - now_ms)
+                                purchase_at_ms.checked_sub(now_ms)
                             });
                         // Only the millisecond purchaseAt can aim a Confirm click; the
                         // bed's own "M:SS" countdown fallback below is whole seconds.
                         if state.bed_skip {
-                            bed_skip_plan = plan_bed_skip(bot, purchase_at_in_ms);
+                            bed_skip_plan = plan_bed_skip(bot, purchase_at_in_ms, planned_at);
                         }
                         // Convert to a remaining-ms delta.
                         let remaining_ms_from_purchase_at = purchase_at_in_ms
@@ -5570,7 +5606,9 @@ async fn handle_window_interaction(
                                         ),
                                     );
                                 }
-                                if bed_skip_plan.take_if(|p| now >= p.send_at).is_some() {
+                                let due = bed_skip_plan.take_if(|p| now >= p.send_at);
+                                let mut buy_only = due.is_none();
+                                if let Some(plan) = due {
                                     // One pair, sent no matter how it goes: later bed clicks
                                     // are Buy-only.
                                     if recent_clicks.len() + 2 > CLICK_BUDGET {
@@ -5578,8 +5616,12 @@ async fn handle_window_interaction(
                                     } else if *state.last_window_id.read() == window_id {
                                         // No threshold from a pair that did not send.
                                         BED_SKIP_PAIR_BUY_NTH.store(0, Ordering::Relaxed);
-                                        match send_bed_skip_pair(bot, state, window_id) {
-                                            Some((buy_sent, confirm_sent)) => {
+                                        match send_bed_skip_pair(bot, state, window_id, plan) {
+                                            PairOutcome::ClockRejected => {
+                                                warn!("[AH] Bed skip: clock check changed during the wait, using normal bed timing");
+                                                buy_only = true;
+                                            }
+                                            PairOutcome::Attempted { buy_sent, confirm_sent } => {
                                                 if buy_sent {
                                                     last_bed_click = Some(now);
                                                     recent_clicks.push_back(now);
@@ -5609,13 +5651,14 @@ async fn handle_window_interaction(
                                                     info!("[AH] Bed skip: the Confirm pre-click did not go out, Confirm Purchase will click it");
                                                 }
                                             }
-                                            None => debug!(
+                                            PairOutcome::ViewChanged => debug!(
                                                 "[AH] Bed skip: view {} no longer open, pair not sent",
                                                 window_id
                                             ),
                                         }
                                     }
-                                } else {
+                                }
+                                if buy_only {
                                     // Fire at the 20ms burst cadence, but only while we still
                                     // have throttle budget left in the current 500ms window,
                                     // keeping two clicks of it for a bed skip pair to come.
@@ -11086,6 +11129,47 @@ mod tests {
         assert_eq!(super::next_container_id(100), 1);
         // Defensive: anything above 100 also restarts at 1.
         assert_eq!(super::next_container_id(255), 1);
+    }
+
+    #[test]
+    fn bed_skip_rechecks_clock_at_send() {
+        use super::{BedSkipPlan, Reading};
+        use std::time::Duration;
+        let start = Reading::now();
+        let second = Duration::from_secs(1);
+        let plan = BedSkipPlan {
+            planned_at: start,
+            send_at: start.monotonic + second,
+            target: start.wall + second,
+        };
+        let due = Reading {
+            wall: plan.target,
+            monotonic: plan.send_at,
+        };
+        assert!(!start.verified(None));
+        assert!(start.verified(Some(start)));
+        assert!(plan.allows_pair(due, Some(start), false));
+        assert!(!plan.allows_pair(due, None, false));
+        assert!(!plan.allows_pair(due, Some(start), true));
+        let at_refresh = Reading {
+            wall: start.wall + Duration::from_secs(30),
+            monotonic: start.monotonic + Duration::from_secs(30),
+        };
+        assert!(plan.allows_pair(at_refresh, Some(start), false));
+        assert!(!plan.allows_pair(at_refresh, None, false));
+        let stale = Reading {
+            wall: at_refresh.wall + second,
+            monotonic: at_refresh.monotonic + second,
+        };
+        assert!(!plan.allows_pair(stale, Some(start), false));
+        assert!(plan.allows_pair(stale, Some(at_refresh), false));
+        for wall in [
+            due.wall + Duration::from_millis(3),
+            due.wall - Duration::from_millis(1),
+        ] {
+            let stepped = Reading { wall, ..due };
+            assert!(!plan.allows_pair(stepped, Some(stepped), false));
+        }
     }
 
     #[test]
