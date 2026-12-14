@@ -10454,10 +10454,13 @@ async fn drill_parts_inner(
 /// single buy.  Same class of "impossible action" as the stale click from
 /// #01E34397, one packet category up.
 fn send_raw_close(bot: &Client, window_id: u8, handlers: &BotEventHandlers) {
-    if handlers.current_window_id() != Some(window_id) {
-        // Leave the tracking alone: when another window is tracked, it is the
-        // one the server has open now, and forgetting it let the next command
-        // go out over an open container (SafeClose saw nothing to close).
+    // Claim the close and clear the tracking atomically before writing. The
+    // old check-then-clear left a gap: on 2026-12-14 16:21:18.679/.680 the
+    // Slot-31 non-purchasable handler and SafeClose both passed the guard
+    // 1.1 ms apart and wrote two ContainerClose packets for window 54. Only
+    // the caller that actually removes the tracked window may send the packet;
+    // a caller for a different id leaves that open window tracked.
+    if !handlers.claim_window_close(window_id) {
         debug!(
             "Not closing window {} (currently tracked open window: {:?}) — \
              server-side close/rebuild already unwound it",
@@ -10469,7 +10472,6 @@ fn send_raw_close(bot: &Client, window_id: u8, handlers: &BotEventHandlers) {
     if write_container_close(bot, window_id) {
         apply_clientside_close(bot, window_id);
     }
-    handlers.clear_window_tracking();
     debug!("Raw-closed window {}", window_id);
 }
 
