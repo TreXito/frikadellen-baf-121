@@ -1049,6 +1049,8 @@ pub enum BotEvent {
         price: u64,
         buy_speed_ms: Option<u64>,
         via_bed: Option<bool>,
+        /// Epoch-ms when "Putting coins in escrow..." was received.
+        purchased_at_ms: Option<i64>,
     },
     /// Item sold on AH
     ItemSold {
@@ -1263,6 +1265,7 @@ impl BotClient {
             bin_view_open_time: self.bin_view_open_time.clone(),
             last_buy_speed_ms: Arc::new(RwLock::new(None)),
             last_buy_via_bed: Arc::new(RwLock::new(None)),
+            last_buy_escrow_at_ms: Arc::new(RwLock::new(None)),
             grace_period_spam_active: Arc::new(AtomicBool::new(false)),
             pending_purchase_at_ms: Arc::new(RwLock::new(None)),
             manual_viewauction_at: Arc::new(RwLock::new(None)),
@@ -2018,6 +2021,11 @@ pub struct BotClientState {
     /// (grace-period) timing loop, `Some(false)` if it was an instant gold_nugget
     /// buy. Taken alongside `last_buy_speed_ms` when the purchase confirms.
     pub last_buy_via_bed: Arc<RwLock<Option<bool>>>,
+    /// Epoch-ms timestamp when "Putting coins in escrow..." arrived for the
+    /// current purchase. Carried into [`BotEvent::ItemPurchased`] so webhooks and
+    /// the backend report the moment the purchase was accepted, not the later
+    /// moment the "You purchased" chat line was handled.
+    pub last_buy_escrow_at_ms: Arc<RwLock<Option<i64>>>,
     /// Set to true while a grace-period spam-click loop is running so a second
     /// chat message does not start a duplicate loop.
     pub grace_period_spam_active: Arc<AtomicBool>,
@@ -2219,6 +2227,7 @@ impl Default for BotClientState {
             bin_view_open_time: Arc::new(RwLock::new(None)),
             last_buy_speed_ms: Arc::new(RwLock::new(None)),
             last_buy_via_bed: Arc::new(RwLock::new(None)),
+            last_buy_escrow_at_ms: Arc::new(RwLock::new(None)),
             grace_period_spam_active: Arc::new(AtomicBool::new(false)),
             pending_purchase_at_ms: Arc::new(RwLock::new(None)),
             manual_viewauction_at: Arc::new(RwLock::new(None)),
@@ -3426,6 +3435,9 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     let buy_speed_ms = state.last_buy_speed_ms.write().take();
                     // Whether this buy went through bed timing (vs an instant nugget).
                     let via_bed = state.last_buy_via_bed.write().take();
+                    // Exact moment the server accepted the purchase (escrow chat),
+                    // captured before the later "You purchased" line arrives.
+                    let purchased_at_ms = state.last_buy_escrow_at_ms.write().take();
                     // Drill part-out: if enabled and this looks like a drill, strip its
                     // installed parts (Fuel Tank / Drill Engine / Upgrade Module) before
                     // it is listed. The spawned task re-checks the item's NBT and only
@@ -3445,11 +3457,13 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         price,
                         buy_speed_ms,
                         via_bed,
+                        purchased_at_ms,
                     });
                 }
             } else if clean_message.contains("Putting coins in escrow") {
                 // "Putting coins in escrow..." — purchase accepted by server.
                 state.escrow_seen.store(true, Ordering::Relaxed);
+                *state.last_buy_escrow_at_ms.write() = Some(chrono::Utc::now().timestamp_millis());
                 // Buy speed is measured from when the BIN Auction View opened
                 // (act-on-open speed), falling back to the /viewauction send time
                 // if the view-open marker is somehow missing.
@@ -4708,6 +4722,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             *state.window_open_info.write() = None;
             // Reset the bed/nugget classifier for THIS purchase.
             *state.last_buy_via_bed.write() = None;
+            *state.last_buy_escrow_at_ms.write() = None;
 
             // Send /viewauction immediately — do NOT wait for tick alignment.
             // The server processes incoming packets at the end of each 50ms
@@ -5253,6 +5268,7 @@ async fn handle_window_interaction(
         *state.purchase_start_time.write() = None;
         *state.pending_purchase_at_ms.write() = None;
         *state.last_buy_via_bed.write() = None;
+        *state.last_buy_escrow_at_ms.write() = None;
         state.fast_buy_clicked.store(false, Ordering::Relaxed);
         state.escrow_seen.store(false, Ordering::Relaxed);
         state.skip_click_sent.store(false, Ordering::Relaxed);

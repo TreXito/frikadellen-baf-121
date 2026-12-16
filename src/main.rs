@@ -972,6 +972,23 @@ fn save_flip_tracker(path: &std::path::Path, ign: &str, tracker: &FlipTrackerMap
     }
 }
 
+/// Resolve the epoch-ms timestamps reported for an `ItemPurchased` event.
+///
+/// `purchased_at_ms` is captured when the bot sees "Putting coins in escrow...";
+/// the event itself arrives later on the "You purchased" chat line. `received_at_ms`
+/// is derived from the event-handling time minus the flip's tracked age, so an
+/// earlier escrow timestamp moves only purchasedAt, never receivedAt.
+fn resolve_purchase_times(
+    event_now_ms: i64,
+    received_age_ms: u64,
+    escrow_at_ms: Option<i64>,
+) -> (i64, i64) {
+    (
+        event_now_ms - received_age_ms as i64,
+        escrow_at_ms.unwrap_or(event_now_ms),
+    )
+}
+
 /// Return the current Unix timestamp in seconds.
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -3034,6 +3051,7 @@ async fn main() -> Result<()> {
                     price,
                     buy_speed_ms: event_buy_speed_ms,
                     via_bed: event_via_bed,
+                    purchased_at_ms: event_purchased_at_ms,
                 } => {
                     // Send uploadScoreboard (with real data) and uploadTab to COFL
                     let ws = ws_client_for_events.clone();
@@ -3071,10 +3089,11 @@ async fn main() -> Result<()> {
                     }
                     // Look up stored flip data and update with real buy price + purchase time.
                     // Also grab the color-coded item name from the flip for colorful output.
-                    // Buy speed comes from the event (flip received → escrow message).
+                    // Buy speed comes from the event (view-open → escrow message).
                     // Exact pipeline timestamps (epoch ms): when the flip arrived over
-                    // the COFL socket and when the purchase completed (this event).
-                    let purchased_at_ms = chrono::Utc::now().timestamp_millis();
+                    // the COFL socket and when the purchase was accepted (escrow).
+                    let event_now_ms = chrono::Utc::now().timestamp_millis();
+                    let purchased_at_ms = event_purchased_at_ms.unwrap_or(event_now_ms);
                     let (
                         opt_target,
                         opt_profit,
@@ -3091,9 +3110,13 @@ async fn main() -> Result<()> {
                                 if let Some(entry) = tracker.get_mut(&key) {
                                     entry.1 = price; // actual buy price
                                                      // Receive time: entry.3 is the never-updated receive
-                                                     // Instant; convert to epoch by subtracting its age.
-                                    let received_at_ms =
-                                        purchased_at_ms - entry.3.elapsed().as_millis() as i64;
+                                                     // Instant; convert to epoch by subtracting its age
+                                                     // from the event-handling time, not from purchasedAt.
+                                    let (received_at_ms, _) = resolve_purchase_times(
+                                        event_now_ms,
+                                        entry.3.elapsed().as_millis() as u64,
+                                        Some(purchased_at_ms),
+                                    );
                                     entry.2 = Instant::now(); // purchase time
                                     let target = entry.0.target;
                                     let ah_fee = calculate_ah_fee(target);
@@ -7903,5 +7926,22 @@ mod tests {
     #[test]
     fn parse_cofl_bz_h_no_match() {
         assert_eq!(parse_cofl_bz_h_total_profit("Some random message"), None);
+    }
+
+    #[test]
+    fn purchase_times_use_escrow_for_purchased_and_event_time_for_received() {
+        let escrow_at_ms = 1_000_000;
+        let event_now_ms = 1_000_055;
+        let received_age_ms = 10_000;
+        let (received_at_ms, purchased_at_ms) =
+            super::resolve_purchase_times(event_now_ms, received_age_ms, Some(escrow_at_ms));
+        assert_eq!(purchased_at_ms, escrow_at_ms);
+        assert_eq!(received_at_ms, event_now_ms - received_age_ms as i64);
+
+        // No escrow timestamp (unexpected chat ordering) falls back to event time.
+        assert_eq!(
+            super::resolve_purchase_times(event_now_ms, received_age_ms, None).1,
+            event_now_ms
+        );
     }
 }
