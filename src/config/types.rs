@@ -210,6 +210,13 @@ pub struct Config {
     #[serde(default = "default_true", alias = "freemoney")]
     pub bedtiming: bool,
 
+    /// Lead bed pre-clicks by the measured live game-connection RTT (+20ms)
+    /// instead of the static `bed_pre_click_ms`. Sends an F3+3 ping every 3s
+    /// on the game connection, so it is opt-in. Requires `bedtiming = true`.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub adaptive_bed_timing: bool,
+
     // ═══════════════════════ Timing / delays ═══════════════════════
     /// Minimum delay between consecutive queued commands in milliseconds.
     /// Prevents back-to-back Hypixel interactions from overlapping.
@@ -670,6 +677,7 @@ impl Default for Config {
             skip: false,
             bed_skip: false,
             bedtiming: true,
+            adaptive_bed_timing: false,
             // Timing / delays
             command_delay_ms: default_command_delay_ms(),
             bed_spam_click_delay: default_bed_spam_click_delay(),
@@ -879,6 +887,12 @@ impl Config {
         self.bedtiming
     }
 
+    /// Whether ping-adaptive bed timing should run. Adaptive timing only has
+    /// an effect inside bed-timing mode, so both switches must be on.
+    pub fn adaptive_bed_timing_enabled(&self) -> bool {
+        self.bedtiming && self.adaptive_bed_timing
+    }
+
     pub fn skip_enabled(&self) -> bool {
         self.skip
     }
@@ -1043,6 +1057,39 @@ mod tests {
     fn bedtiming_defaults_true_when_absent() {
         let config: Config = toml::from_str("").expect("config should parse");
         assert!(config.bedtiming_enabled());
+    }
+
+    #[test]
+    fn adaptive_bed_timing_defaults_false() {
+        let config = Config::default();
+        assert!(!config.adaptive_bed_timing);
+        assert!(!config.adaptive_bed_timing_enabled());
+        let toml =
+            toml::to_string_pretty(&Config::default()).expect("default config should serialize");
+        assert!(
+            toml.lines()
+                .any(|l| l.trim() == "adaptive_bed_timing = false"),
+            "adaptive_bed_timing should appear in default config"
+        );
+    }
+
+    #[test]
+    fn parses_adaptive_bed_timing() {
+        let config: Config =
+            toml::from_str("adaptive_bed_timing = true").expect("config should parse");
+        assert!(config.adaptive_bed_timing);
+        assert!(
+            config.adaptive_bed_timing_enabled(),
+            "bedtiming defaults to true, so adaptive timing is active"
+        );
+    }
+
+    #[test]
+    fn adaptive_bed_timing_requires_bedtiming() {
+        let config: Config = toml::from_str("bedtiming = false\nadaptive_bed_timing = true")
+            .expect("config should parse");
+        assert!(config.adaptive_bed_timing);
+        assert!(!config.adaptive_bed_timing_enabled());
     }
 
     #[test]

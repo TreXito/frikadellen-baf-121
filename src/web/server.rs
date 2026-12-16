@@ -2368,6 +2368,10 @@ async fn save_config_json(
         // panel never wipes the user's authenticated COFL sessions.
         config.sessions = existing.sessions;
         config.normalize_do_not_relist_ids();
+        if patch.contains_key("adaptive_bed_timing") || patch.contains_key("bedtiming") {
+            crate::hypixel_ping::ADAPTIVE_BED_TIMING
+                .store(config.adaptive_bed_timing_enabled(), Ordering::Relaxed);
+        }
         let duration_changed = existing.auction_duration_hours != config.auction_duration_hours;
         enable_ah.store(config.enable_ah_flips, Ordering::Relaxed);
         enable_bz.store(config.enable_bazaar_flips, Ordering::Relaxed);
