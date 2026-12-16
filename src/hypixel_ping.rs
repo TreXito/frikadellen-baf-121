@@ -32,10 +32,10 @@ pub static LATEST_PING_MS: AtomicU64 = AtomicU64::new(0);
 /// hop the SLP probe skips. Updated from the packet handler in `bot::client`.
 pub static LATEST_LIVE_PING_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Operator opt-in for ping-adaptive bed timing: lead the bed pre-click by the
+/// Opt-in for ping-adaptive bed timing: lead the bed pre-click by the
 /// measured live-connection RTT instead of the static `bed_pre_click_ms`
-/// config value. Off by default; flipped only by a backend control command
-/// (never exposed in config.toml or the instance web panel).
+/// config value. Seeded from `adaptive_bed_timing` in config.toml at startup;
+/// a backend control command may still override it live. Off by default.
 pub static ADAPTIVE_BED_TIMING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
