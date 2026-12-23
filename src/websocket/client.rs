@@ -157,6 +157,11 @@ pub enum CoflEvent {
     /// Finder listInstructions: items the finder priced for listing.
     /// Contains an array of {name, listAt, volumePerDay, confidence, slot} objects.
     ListInstructions(serde_json::Value),
+    /// Finder relistInstructions: active listings the finder wants cancelled
+    /// and re-listed at a new price. Contains {items:[{name, oldStartingBid,
+    /// listAt, ...}], ...}. The finder computes the new price; the mod executes
+    /// the cancel + list through the normal AH flows.
+    RelistInstructions(serde_json::Value),
 }
 
 #[derive(Clone)]
@@ -474,6 +479,10 @@ impl CoflWebSocket {
                 }
                 Some("listInstructions") => {
                     let _ = tx.send(CoflEvent::ListInstructions(v));
+                    return Ok(());
+                }
+                Some("relistInstructions") => {
+                    let _ = tx.send(CoflEvent::RelistInstructions(v));
                     return Ok(());
                 }
                 _ => {}

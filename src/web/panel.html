@@ -2129,6 +2129,8 @@ const CONFIG_SCHEMA = [
      help:'Needed in finder-only mode: COFL never sends createAuction there, so without this nothing lists your buys.'},
     {key:'finder_report_purse', group:'finder', type:'bool', label:'Report purse to the finder',
      help:'Lets the finder size flips to this account. Sent ONLY to finder sockets, never to Coflnet.'},
+    {key:'finder_send_active_auctions', group:'finder', type:'bool', label:'Send active listings to the finder',
+     help:'Lets the finder compute dynamic relisting prices. Sent with the purse report, only to finder sockets.'},
 
     // ── Notifications ──
     {key:'webhook_url', group:'notify', type:'text', label:'Discord webhook URL', wide:true, secret:true,

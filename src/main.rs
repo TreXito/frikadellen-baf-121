@@ -702,35 +702,428 @@ fn should_drop_bazaar_command_during_ah_pause(
 /// Flip tracker entry: (flip, actual_buy_price, purchase_instant, flip_receive_instant)
 /// buy_price is 0 until ItemPurchased fires and updates it.
 /// flip_receive_instant is set when the flip is received and never changed (used for buy-speed).
+///
+/// Keyed by normalized auction id (the active listing id for the flip), never
+/// by item name: two flips of the same item must not overwrite or remove each
+/// other. When a relist confirmation carries the new listing id, the entry is
+/// re-keyed to that id. Item-name lookup is only a best-effort fallback for
+/// legacy data or a listing confirmation that did not expose a new id.
 type FlipTrackerMap = Arc<Mutex<HashMap<String, (Flip, u64, Instant, Instant)>>>;
 
+/// Normalize an auction id for tracker keys. Hypixel's viewauction ids are
+/// lowercase hex without dashes; trim/lowercase so callers can pass either
+/// the raw UUID or a formatted one.
+fn normalize_auction_id(id: &str) -> Option<String> {
+    let normalized = id.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn flip_tracker_key(flip: &Flip) -> Option<String> {
+    flip.uuid.as_deref().and_then(normalize_auction_id)
+}
+
+fn normalize_item_tracker_key(item_name: &str) -> String {
+    frikadellen_baf::utils::remove_minecraft_colors(item_name)
+        .trim()
+        .to_lowercase()
+}
+
+/// Find the key of the single tracker entry whose flip item name matches.
+/// Returns None when multiple entries exist for the same name — callers that
+/// need to disambiguate should use the auction id instead of guessing.
+fn find_tracker_key_by_item_name_unique(
+    tracker: &HashMap<String, (Flip, u64, Instant, Instant)>,
+    item_name: &str,
+) -> Option<String> {
+    let needle = normalize_item_tracker_key(item_name);
+    let mut matches = tracker
+        .iter()
+        .filter(|(_, (flip, _, _, _))| normalize_item_tracker_key(&flip.item_name) == needle);
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(first.0.clone())
+    }
+}
+
+/// Look up a purchase tracker entry: exact auction id when present. Without an
+/// id, only a unique still-unpurchased entry for the same item name is safe.
+fn find_purchase_tracker_key(
+    tracker: &HashMap<String, (Flip, u64, Instant, Instant)>,
+    auction_uuid: Option<&str>,
+    item_name: &str,
+) -> Option<String> {
+    if let Some(id) = auction_uuid.and_then(normalize_auction_id) {
+        if tracker.contains_key(&id) {
+            return Some(id);
+        }
+    }
+    let needle = normalize_item_tracker_key(item_name);
+    let mut matches = tracker.iter().filter(|(_, (flip, buy_price, _, _))| {
+        *buy_price == 0 && normalize_item_tracker_key(&flip.item_name) == needle
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(first.0.clone())
+    }
+}
+
+/// Look up a sold auction's tracker entry: exact sale auction id first. If the
+/// listing id was not captured at listing time (so the entry still carries the
+/// original purchase id), fall back only when there is a single matching
+/// bought entry for the item name.
+fn find_sold_tracker_key(
+    tracker: &HashMap<String, (Flip, u64, Instant, Instant)>,
+    auction_uuid: Option<&str>,
+    item_name: &str,
+) -> Option<String> {
+    if let Some(id) = auction_uuid.and_then(normalize_auction_id) {
+        if tracker.contains_key(&id) {
+            return Some(id);
+        }
+    }
+    let needle = normalize_item_tracker_key(item_name);
+    let mut bought = tracker.iter().filter(|(_, (flip, buy_price, _, _))| {
+        *buy_price > 0 && normalize_item_tracker_key(&flip.item_name) == needle
+    });
+    if let Some(first) = bought.next() {
+        if bought.next().is_none() {
+            return Some(first.0.clone());
+        }
+        return None;
+    }
+    find_tracker_key_by_item_name_unique(tracker, item_name)
+}
+
+/// Re-key a bought flip from its purchase auction id to the new listing's
+/// auction id after "BIN Auction started". Without this, the sold clickEvent
+/// (which carries the new listing id) would not find the purchase record.
+fn rekey_tracked_flip_on_listing(
+    tracker: &FlipTrackerMap,
+    item_name: &str,
+    new_auction_uuid: Option<&str>,
+) {
+    let Some(new_key) = new_auction_uuid.and_then(normalize_auction_id) else {
+        return;
+    };
+    let Ok(mut t) = tracker.lock() else {
+        return;
+    };
+    if t.contains_key(&new_key) {
+        return;
+    }
+    let needle = normalize_item_tracker_key(item_name);
+    let mut matches = t.iter().filter(|(_, (flip, buy_price, _, _))| {
+        *buy_price > 0 && normalize_item_tracker_key(&flip.item_name) == needle
+    });
+    let Some((old_key, (flip, buy_price, purchased, received))) =
+        matches.next().map(|(k, v)| (k.clone(), v.clone()))
+    else {
+        return;
+    };
+    if matches.next().is_some() {
+        debug!(
+            "[FlipTracker] Multiple bought entries match '{}' — not re-keying to {} without a unique target",
+            item_name, new_key
+        );
+        return;
+    }
+    if old_key == new_key {
+        return;
+    }
+    t.remove(&old_key);
+    t.insert(new_key.clone(), (flip, buy_price, purchased, received));
+    info!(
+        "[FlipTracker] Re-keyed bought flip '{}' from {} to listing {}",
+        item_name, old_key, new_key
+    );
+}
+
 /// Recover a bought item's originating finder and expected profit (coins) from
-/// the flip tracker, for the do_not_relist blocklist. Key is the color-stripped
-/// lowercased item name (how flips are tracked). Profit = target − buy − AH fee,
-/// matching the purchase-webhook figure. Returns (None, None) when the flip is
-/// not tracked (e.g. bought in a previous session) — callers then gate on item
-/// id only. Applies to both COFL and finder flips.
+/// the flip tracker, for the do_not_relist blocklist. Profit = target − buy −
+/// AH fee, matching the purchase-webhook figure. Returns (None, None) when the
+/// flip is not tracked (e.g. bought in a previous session) — callers then gate
+/// on item id only. Applies to both COFL and finder flips.
 fn tracked_finder_profit(
     tracker: &FlipTrackerMap,
     item_name: &str,
 ) -> (Option<String>, Option<i64>) {
-    let key = frikadellen_baf::utils::remove_minecraft_colors(item_name).to_lowercase();
+    let needle = normalize_item_tracker_key(item_name);
     match tracker.lock() {
-        Ok(t) => match t.get(&key) {
-            Some(entry) => {
-                let buy = entry.1;
-                let target = entry.0.target;
-                let profit = if buy > 0 && target > 0 {
-                    Some(target as i64 - buy as i64 - calculate_ah_fee(target) as i64)
-                } else {
-                    None
-                };
-                (entry.0.finder.clone(), profit)
+        Ok(t) => {
+            let entry = t
+                .values()
+                .filter(|(flip, _, _, _)| normalize_item_tracker_key(&flip.item_name) == needle)
+                .max_by_key(|(_, _, purchased, _)| *purchased);
+            match entry {
+                Some(entry) => {
+                    let buy = entry.1;
+                    let target = entry.0.target;
+                    let profit = if buy > 0 && target > 0 {
+                        Some(target as i64 - buy as i64 - calculate_ah_fee(target) as i64)
+                    } else {
+                        None
+                    };
+                    (entry.0.finder.clone(), profit)
+                }
+                None => (None, None),
             }
-            None => (None, None),
-        },
+        }
         Err(_) => (None, None),
     }
+}
+
+/// Snapshot of the most recent tracked flip for an item name, for the legacy
+/// item-name callers (createAuction profitability guard and lister metadata).
+fn tracked_flip_by_item_name(tracker: &FlipTrackerMap, item_name: &str) -> Option<(Flip, u64)> {
+    let needle = normalize_item_tracker_key(item_name);
+    let t = tracker.lock().ok()?;
+    t.values()
+        .filter(|(flip, _, _, _)| normalize_item_tracker_key(&flip.item_name) == needle)
+        .max_by_key(|(_, _, purchased, _)| *purchased)
+        .map(|(flip, buy_price, _, _)| (flip.clone(), *buy_price))
+}
+
+/// Match two item names for relist resolution. Exact normalized names win;
+/// containment tolerates reforge/star decorators on one side, but only for
+/// names long enough not to match an unrelated item.
+fn relist_item_names_match(a: &str, b: &str) -> bool {
+    let na = normalize_item_tracker_key(a);
+    let nb = normalize_item_tracker_key(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    let (short, long) = if na.len() <= nb.len() {
+        (na, nb)
+    } else {
+        (nb, na)
+    };
+    short.len() >= 4 && long.contains(&short)
+}
+
+/// Active listings from the cached Manage Auctions snapshot, for the finder's
+/// dynamic repricing. None = cache absent or unreadable (never mistake a
+/// never-opened GUI for "no active listings"); Some(vec![]) = genuinely empty.
+fn active_auctions_from_cache(cached: &str) -> Option<Vec<serde_json::Value>> {
+    let arr: Vec<serde_json::Value> = serde_json::from_str(cached).ok()?;
+    // Keep the status frame small: drop the lore blob and panel-only fields,
+    // keep what dynamic repricing actually reads.
+    Some(
+        arr.into_iter()
+            .filter(|a| a.get("status").and_then(|s| s.as_str()) == Some("active"))
+            .map(|a| {
+                let mut out = serde_json::Map::new();
+                for key in [
+                    "item_name",
+                    "tag",
+                    "starting_bid",
+                    "highest_bid",
+                    "time_remaining_seconds",
+                    "buyable_in_seconds",
+                    "ends_at_ms",
+                    "bin",
+                ] {
+                    if let Some(v) = a.get(key) {
+                        out.insert(key.to_string(), v.clone());
+                    }
+                }
+                serde_json::Value::Object(out)
+            })
+            .collect(),
+    )
+}
+
+/// Resolve which active listing to cancel for a relist instruction. A price
+/// supplied by the finder is trusted: `CancelAuction` looks for that exact
+/// item+bid in Manage Auctions and simply finds nothing if it is already gone,
+/// so a stale cache never needs to block a relist. Only when `old_bid == 0`
+/// do we resolve from the cached snapshot, and then only a unique active
+/// listing for the item is accepted.
+fn resolve_relist_active_bid(
+    cached: Option<&str>,
+    item_name: &str,
+    old_bid: u64,
+) -> Result<u64, String> {
+    if old_bid > 0 {
+        return Ok(old_bid);
+    }
+    let cached = cached.ok_or_else(|| "no cached Manage Auctions snapshot yet".to_string())?;
+    let arr: Vec<serde_json::Value> =
+        serde_json::from_str(cached).map_err(|e| format!("bad cached auctions JSON: {e}"))?;
+    let active: Vec<&serde_json::Value> = arr
+        .iter()
+        .filter(|a| a.get("status").and_then(|s| s.as_str()) == Some("active"))
+        .collect();
+    let bids_for = |match_name: bool| -> Vec<u64> {
+        let mut bids: Vec<u64> = Vec::new();
+        for a in &active {
+            let Some(name) = a.get("item_name").and_then(|s| s.as_str()) else {
+                continue;
+            };
+            let name_matches = if match_name {
+                relist_item_names_match(name, item_name)
+            } else {
+                normalize_item_tracker_key(name) == normalize_item_tracker_key(item_name)
+            };
+            if !name_matches {
+                continue;
+            }
+            let bid = a.get("starting_bid").and_then(|v| v.as_u64()).unwrap_or(0);
+            if bid > 0 && !bids.contains(&bid) {
+                bids.push(bid);
+            }
+        }
+        bids
+    };
+    let mut exact = bids_for(false);
+    let broad = bids_for(true);
+    if exact.is_empty() {
+        exact = broad;
+    }
+    match exact.as_slice() {
+        [bid] => Ok(*bid),
+        [] => Err(format!(
+            "no active auction for '{}' in cached snapshot",
+            item_name
+        )),
+        many => Err(format!(
+            "ambiguous active auctions for '{}': {:?}",
+            item_name, many
+        )),
+    }
+}
+
+/// Execute a finder `relistInstructions` message: resolve each active listing
+/// and queue a RelistAuction command. The finder computes prices; the mod only
+/// enforces safety gates (finder_auto_list, blocklist, free inventory slot,
+/// snapshot existence) before cancelling. Returns how many were queued.
+fn enqueue_relist_instructions(
+    v: &serde_json::Value,
+    bc: &BotClient,
+    queue: &CommandQueue,
+    config: &frikadellen_baf::config::Config,
+    tracker: &FlipTrackerMap,
+    recent: &mut HashMap<String, Instant>,
+) -> usize {
+    if !config.finder_auto_list {
+        debug!("[RelistFinder] Ignoring relistInstructions — finder_auto_list is off");
+        return 0;
+    }
+    if let Some(sk) = v.get("skipped").and_then(|s| s.as_array()) {
+        for s in sk {
+            let name = s.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+            let reason = s
+                .get("reason")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unpriceable");
+            let clean = frikadellen_baf::utils::remove_minecraft_colors(name);
+            info!("[RelistFinder] Finder skipped \"{}\" - {}", clean, reason);
+            print_mc_chat(&format!(
+                "§f[§4BAF§f]: §eWon't relist §f{}§e — {}",
+                clean, reason
+            ));
+        }
+    }
+    let Some(items) = v.get("items").and_then(|i| i.as_array()) else {
+        return 0;
+    };
+    recent.retain(|_, at| at.elapsed() < Duration::from_secs(300));
+    let cached = bc.get_cached_my_auctions_json();
+    let mut queued = 0usize;
+    for it in items {
+        let Some(mut spec) =
+            frikadellen_baf::types::parse_relist_instruction(it, config.auction_duration_hours)
+        else {
+            info!(
+                "[RelistFinder] Skipping malformed relist instruction: {}",
+                it
+            );
+            continue;
+        };
+        let dedupe = format!(
+            "{}|{}",
+            normalize_item_tracker_key(&spec.item_name),
+            spec.old_starting_bid
+        );
+        if recent
+            .get(&dedupe)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        {
+            debug!(
+                "[RelistFinder] Cooldown: skipping '{}' @ {}",
+                spec.item_name, spec.old_starting_bid
+            );
+            continue;
+        }
+        let resolved_bid = match resolve_relist_active_bid(
+            cached.as_deref(),
+            &spec.item_name,
+            spec.old_starting_bid,
+        ) {
+            Ok(bid) => bid,
+            Err(reason) => {
+                info!("[RelistFinder] Skipping '{}' — {}", spec.item_name, reason);
+                continue;
+            }
+        };
+        spec.old_starting_bid = resolved_bid;
+        let (blk_finder, blk_profit) = tracked_finder_profit(tracker, &spec.item_name);
+        if let Some(reason) =
+            config.relist_block_reason(spec.item_id.as_deref(), blk_finder.as_deref(), blk_profit)
+        {
+            info!(
+                "[RelistFinder] Won't relist \"{}\" - {}",
+                spec.item_name, reason
+            );
+            print_mc_chat(&format!(
+                "§f[§4BAF§f]: §e🛑 Won't relist §r{}§r §7— {}",
+                spec.item_name, reason
+            ));
+            continue;
+        }
+        if bc.empty_slot_count() == 0 {
+            info!(
+                "[RelistFinder] Skipping '{}' — inventory full, cannot take the item back",
+                spec.item_name
+            );
+            continue;
+        }
+        if bc.is_auction_slot_blocked() {
+            info!(
+                "[RelistFinder] Skipping '{}' — auction slot is blocked",
+                spec.item_name
+            );
+            continue;
+        }
+        recent.insert(dedupe, Instant::now());
+        info!(
+            "[RelistFinder] Dynamic relist: '{}' @ {} -> {} ({}h)",
+            spec.item_name, spec.old_starting_bid, spec.new_starting_bid, spec.duration_hours
+        );
+        print_mc_chat(&format!(
+            "§f[§4BAF§f]: §e♻ Relisting §r{} §7@ §6{}§7 → §a{}§7 coins",
+            spec.item_name,
+            format_coins(spec.old_starting_bid as i64),
+            format_coins(spec.new_starting_bid as i64)
+        ));
+        queue.enqueue(
+            frikadellen_baf::types::CommandType::RelistAuction { spec },
+            frikadellen_baf::types::CommandPriority::Normal,
+            false,
+        );
+        queued += 1;
+    }
+    queued
 }
 
 /// GitHub release response (subset of fields).
@@ -876,6 +1269,10 @@ struct TrackedFlipEntry {
     purchased_at: u64,
     /// Unix seconds when the flip was received from the finder/COFL socket.
     received_at: u64,
+    /// Current auction id key for this flip (purchase id until relisted, then
+    /// the active listing id). Optional for files written by older versions.
+    #[serde(default)]
+    auction_id: Option<String>,
 }
 
 /// Load every account's persisted flip tracker.
@@ -911,8 +1308,17 @@ fn restore_flip_tracker(
         if now.saturating_sub(entry.purchased_at) > MAX_TRACKED_FLIP_AGE_SECS {
             continue;
         }
+        // New files store the current auction id explicitly (it may differ from
+        // flip.uuid after a relist). Legacy files keyed by item name migrate to
+        // the purchase auction id when the flip carries one.
+        let restored_key = entry
+            .auction_id
+            .as_deref()
+            .and_then(normalize_auction_id)
+            .or_else(|| entry.flip.uuid.as_deref().and_then(normalize_auction_id))
+            .unwrap_or_else(|| key.clone());
         out.insert(
-            key.clone(),
+            restored_key,
             (
                 entry.flip.clone(),
                 entry.buy_price,
@@ -950,6 +1356,7 @@ fn save_flip_tracker(path: &std::path::Path, ign: &str, tracker: &FlipTrackerMap
                         buy_price: *buy_price,
                         purchased_at: now.saturating_sub(purchased.elapsed().as_secs()),
                         received_at: now.saturating_sub(received.elapsed().as_secs()),
+                        auction_id: Some(key.clone()),
                     },
                 )
             })
@@ -1879,7 +2286,14 @@ async fn main() -> Result<()> {
                                             _ => continue,
                                         };
                                         let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { continue };
-                                        if v.get("type").and_then(|t| t.as_str()) != Some("flip") {
+                                        let msg_type = v.get("type").and_then(|t| t.as_str());
+                                        if msg_type == Some("relistInstructions") {
+                                            if agg_tx.send(CoflEvent::RelistInstructions(v)).is_err() {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        if msg_type != Some("flip") {
                                             continue;
                                         }
                                         let Some(f) = v.get("flip") else { continue };
@@ -1987,6 +2401,7 @@ async fn main() -> Result<()> {
     if config.finder_report_purse {
         let bc = bot_client.clone();
         let status_holder = finder_status.clone();
+        let send_active_auctions = config.finder_send_active_auctions;
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
@@ -2003,12 +2418,31 @@ async fn main() -> Result<()> {
                 let inv_used = 36u8.saturating_sub(inv_free);
                 let auction_at_limit = bc.is_auction_at_limit();
                 let worth = purse.saturating_add(locked);
-                let json = format!(
-                    "{{\"type\":\"purse\",\"purse\":{},\"locked\":{},\"worth\":{},\"invFree\":{},\"auctions\":{},\"invUsed\":{},\"auctionAtLimit\":{}}}",
-                    purse, locked, worth, inv_free, auctions, inv_used, auction_at_limit
-                );
+                let mut status = serde_json::json!({
+                    "type": "purse",
+                    "purse": purse,
+                    "locked": locked,
+                    "worth": worth,
+                    "invFree": inv_free,
+                    "auctions": auctions,
+                    "invUsed": inv_used,
+                    "auctionAtLimit": auction_at_limit,
+                });
+                // Dynamic-repricing input: the finder computes new prices and
+                // sends them back as `relistInstructions`. Carried in the same
+                // status frame so both finder-feed paths (primary socket and
+                // `finder_ws_url`) relay it with the existing writer.
+                if send_active_auctions {
+                    if let Some(cached) = bc.get_cached_my_auctions_json() {
+                        if let Some(active) = active_auctions_from_cache(&cached) {
+                            status["activeAuctions"] = serde_json::Value::Array(active);
+                            status["activeAuctionsSentAt"] =
+                                serde_json::json!(chrono::Utc::now().timestamp_millis());
+                        }
+                    }
+                }
                 if let Ok(mut g) = status_holder.lock() {
-                    *g = Some(json);
+                    *g = Some(status.to_string());
                 }
             }
         });
@@ -3052,6 +3486,8 @@ async fn main() -> Result<()> {
                     buy_speed_ms: event_buy_speed_ms,
                     via_bed: event_via_bed,
                     purchased_at_ms: event_purchased_at_ms,
+                    auction_uuid: event_auction_uuid,
+                    purse: event_purse,
                 } => {
                     // Send uploadScoreboard (with real data) and uploadTab to COFL
                     let ws = ws_client_for_events.clone();
@@ -3103,11 +3539,14 @@ async fn main() -> Result<()> {
                         opt_received_at_ms,
                         opt_list_at,
                     ) = {
-                        let key = frikadellen_baf::utils::remove_minecraft_colors(&item_name)
-                            .to_lowercase();
                         match flip_tracker_events.lock() {
                             Ok(mut tracker) => {
-                                if let Some(entry) = tracker.get_mut(&key) {
+                                let key = find_purchase_tracker_key(
+                                    &tracker,
+                                    event_auction_uuid.as_deref(),
+                                    &item_name,
+                                );
+                                if let Some(entry) = key.and_then(|k| tracker.get_mut(&k)) {
                                     entry.1 = price; // actual buy price
                                                      // Receive time: entry.3 is the never-updated receive
                                                      // Instant; convert to epoch by subtracting its age
@@ -3122,7 +3561,8 @@ async fn main() -> Result<()> {
                                     let ah_fee = calculate_ah_fee(target);
                                     let expected_profit =
                                         target as i64 - price as i64 - ah_fee as i64;
-                                    let uuid = entry.0.uuid.clone();
+                                    let uuid =
+                                        event_auction_uuid.clone().or_else(|| entry.0.uuid.clone());
                                     let finder = entry.0.finder.clone();
                                     (
                                         Some(target),
@@ -3134,12 +3574,28 @@ async fn main() -> Result<()> {
                                         entry.0.list_at,
                                     )
                                 } else {
-                                    (None, None, item_name.clone(), None, None, None, None)
+                                    (
+                                        None,
+                                        None,
+                                        item_name.clone(),
+                                        event_auction_uuid.clone(),
+                                        None,
+                                        None,
+                                        None,
+                                    )
                                 }
                             }
                             Err(e) => {
                                 warn!("Flip tracker lock failed at ItemPurchased: {}", e);
-                                (None, None, item_name.clone(), None, None, None, None)
+                                (
+                                    None,
+                                    None,
+                                    item_name.clone(),
+                                    event_auction_uuid.clone(),
+                                    None,
+                                    None,
+                                    None,
+                                )
                             }
                         }
                     };
@@ -3217,7 +3673,7 @@ async fn main() -> Result<()> {
                         opt_profit,
                         event_buy_speed_ms,
                         opt_finder.as_deref(),
-                        bot_client_clone.get_purse(),
+                        event_purse,
                         opt_auction_uuid.as_deref(),
                         event_via_bed,
                         opt_received_at_ms,
@@ -3284,7 +3740,7 @@ async fn main() -> Result<()> {
                                 let item = item_name.clone();
                                 let did =
                                     config_for_events.active_discord_id().map(|s| s.to_string());
-                                let purse = bot_client_clone.get_purse();
+                                let purse = event_purse;
                                 let uuid_str = opt_auction_uuid.clone();
                                 let finder = opt_finder_for_flip.clone();
                                 if profit
@@ -3359,7 +3815,7 @@ async fn main() -> Result<()> {
                             let url = webhook_url.to_string();
                             let name = ingame_name_for_events.clone();
                             let item = item_name.clone();
-                            let purse = bot_client_clone.get_purse();
+                            let purse = event_purse;
                             let uuid_str = opt_auction_uuid.clone();
                             tokio::spawn(async move {
                                 frikadellen_baf::webhook::send_webhook_manual_purchase(
@@ -3380,7 +3836,7 @@ async fn main() -> Result<()> {
                             let url = webhook_url.to_string();
                             let name = ingame_name_for_events.clone();
                             let item = item_name.clone();
-                            let purse = bot_client_clone.get_purse();
+                            let purse = event_purse;
                             let uuid_str = opt_auction_uuid.clone();
                             tokio::spawn(async move {
                                 frikadellen_baf::webhook::send_webhook_item_purchased(
@@ -3407,36 +3863,50 @@ async fn main() -> Result<()> {
                     item_name,
                     price,
                     buyer,
+                    auction_uuid: event_auction_uuid,
+                    purse: event_purse,
                 } => {
                     command_queue_clone.enqueue(
                         frikadellen_baf::types::CommandType::ClaimSoldItem,
                         frikadellen_baf::types::CommandPriority::High,
                         true,
                     );
-                    // Look up flip data to calculate actual profit + time to sell
+                    // Look up flip data to calculate actual profit + time to sell.
+                    // Exact sold-auction id first; unique item-name fallback only
+                    // when the listing confirmation never exposed a new id.
                     let (opt_profit, opt_buy_price, opt_time_secs, opt_auction_uuid) = {
-                        let key = frikadellen_baf::utils::remove_minecraft_colors(&item_name)
-                            .to_lowercase();
                         match flip_tracker_events.lock() {
                             Ok(mut tracker) => {
-                                if let Some(entry) = tracker.remove(&key) {
+                                let key = find_sold_tracker_key(
+                                    &tracker,
+                                    event_auction_uuid.as_deref(),
+                                    &item_name,
+                                );
+                                if let Some(entry) = key.and_then(|k| tracker.remove(&k)) {
                                     let (flip, buy_price, purchase_time, _receive_time) = entry;
+                                    let webhook_uuid =
+                                        event_auction_uuid.clone().or(flip.uuid.clone());
                                     if buy_price > 0 {
                                         let ah_fee = calculate_ah_fee(price);
                                         let profit =
                                             price as i64 - buy_price as i64 - ah_fee as i64;
                                         let time_secs = purchase_time.elapsed().as_secs();
-                                        (Some(profit), Some(buy_price), Some(time_secs), flip.uuid)
+                                        (
+                                            Some(profit),
+                                            Some(buy_price),
+                                            Some(time_secs),
+                                            webhook_uuid,
+                                        )
                                     } else {
-                                        (None, None, None, flip.uuid)
+                                        (None, None, None, webhook_uuid)
                                     }
                                 } else {
-                                    (None, None, None, None)
+                                    (None, None, None, event_auction_uuid.clone())
                                 }
                             }
                             Err(e) => {
                                 warn!("Flip tracker lock failed at ItemSold: {}", e);
-                                (None, None, None, None)
+                                (None, None, None, event_auction_uuid.clone())
                             }
                         }
                     };
@@ -3473,7 +3943,7 @@ async fn main() -> Result<()> {
                         let name = ingame_name_for_events.clone();
                         let item = item_name.clone();
                         let b = buyer.clone();
-                        let purse = bot_client_clone.get_purse();
+                        let purse = event_purse;
                         let uuid_str = opt_auction_uuid.clone();
                         tokio::spawn(async move {
                             frikadellen_baf::webhook::send_webhook_item_sold(
@@ -3558,6 +4028,7 @@ async fn main() -> Result<()> {
                     amount,
                     price_per_unit,
                     is_buy_order,
+                    purse: event_purse,
                 } => {
                     backend_handle_events.report_event(
                         "order_placed",
@@ -3593,17 +4064,21 @@ async fn main() -> Result<()> {
                     if config_for_events.active_bazaar_webhook_url().is_some() {
                         // Batched into the periodic bazaar digest (see
                         // spawn_bazaar_digest_flusher) instead of one embed per order.
-                        frikadellen_baf::webhook::digest_order_placed(
-                            is_buy_order,
-                            bot_client_clone.get_purse(),
-                        );
+                        frikadellen_baf::webhook::digest_order_placed(is_buy_order, event_purse);
                     }
                 }
                 frikadellen_baf::bot::BotEvent::AuctionListed {
                     item_name,
                     starting_bid,
                     duration_hours,
+                    auction_uuid: event_auction_uuid,
+                    purse: event_purse,
                 } => {
+                    rekey_tracked_flip_on_listing(
+                        &flip_tracker_events,
+                        &item_name,
+                        event_auction_uuid.as_deref(),
+                    );
                     backend_handle_events.report_event(
                         "list",
                         &ingame_name_for_events,
@@ -3628,7 +4103,7 @@ async fn main() -> Result<()> {
                         let url = webhook_url.to_string();
                         let name = ingame_name_for_events.clone();
                         let item = item_name.clone();
-                        let purse = bot_client_clone.get_purse();
+                        let purse = event_purse;
                         let active_listings = bot_client_clone.active_auction_count();
                         tokio::spawn(async move {
                             frikadellen_baf::webhook::send_webhook_auction_listed(
@@ -3647,6 +4122,8 @@ async fn main() -> Result<()> {
                 frikadellen_baf::bot::BotEvent::AuctionCancelled {
                     item_name,
                     starting_bid,
+                    auction_uuid: _event_auction_uuid,
+                    purse: event_purse,
                 } => {
                     let baf_msg = format!(
                         "§f[§4BAF§f]: §c❌ Auction cancelled: §r{} §7@ §6{}§7 coins",
@@ -3659,7 +4136,7 @@ async fn main() -> Result<()> {
                         let url = webhook_url.to_string();
                         let name = ingame_name_for_events.clone();
                         let item = item_name.clone();
-                        let purse = bot_client_clone.get_purse();
+                        let purse = event_purse;
                         let remaining_listings = bot_client_clone.active_auction_count();
                         tokio::spawn(async move {
                             frikadellen_baf::webhook::send_webhook_auction_cancelled(
@@ -3697,6 +4174,7 @@ async fn main() -> Result<()> {
                     item_name,
                     is_buy_order,
                     claimed_amount,
+                    purse: event_purse,
                 } => {
                     backend_handle_events.report_event(
                         "order_collected",
@@ -3846,10 +4324,7 @@ async fn main() -> Result<()> {
                     if config_for_events.active_bazaar_webhook_url().is_some() {
                         // Batched into the periodic bazaar digest (net profit is
                         // summed there) instead of one embed per collected order.
-                        frikadellen_baf::webhook::digest_order_collected(
-                            opt_profit,
-                            bot_client_clone.get_purse(),
-                        );
+                        frikadellen_baf::webhook::digest_order_collected(opt_profit, event_purse);
                     }
                     // After collecting a SELL order, request `/cofl bz h` for
                     // authoritative BZ session profit.  A few seconds' delay gives
@@ -3887,6 +4362,7 @@ async fn main() -> Result<()> {
                     item_name,
                     is_buy_order,
                     already_collected,
+                    purse: event_purse,
                 } => {
                     // When already_collected is true, a BazaarOrderCollected event
                     // already removed this order from the tracker (partial collect
@@ -3927,9 +4403,7 @@ async fn main() -> Result<()> {
                     if config_for_events.active_bazaar_webhook_url().is_some() {
                         // Batched into the periodic bazaar digest instead of one
                         // embed per cancelled order.
-                        frikadellen_baf::webhook::digest_order_cancelled(
-                            bot_client_clone.get_purse(),
-                        );
+                        frikadellen_baf::webhook::digest_order_cancelled(event_purse);
                     }
                 }
                 frikadellen_baf::bot::BotEvent::BazaarOrderFilled {
@@ -4066,6 +4540,7 @@ async fn main() -> Result<()> {
     // for per-order profit when local buy-cost tracking has no data.
     let bz_list_items: Arc<std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>> =
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut recent_relist_requests: HashMap<String, Instant> = HashMap::new();
 
     tokio::spawn(async move {
         use frikadellen_baf::types::{CommandPriority, CommandType};
@@ -4208,13 +4683,21 @@ async fn main() -> Result<()> {
                     print_mc_chat(&baf_msg);
                     let _ = chat_tx_ws.send(baf_msg);
 
-                    // Store flip in tracker so ItemPurchased / ItemSold webhooks can include profit
-                    {
-                        let key = frikadellen_baf::utils::remove_minecraft_colors(&flip.item_name)
-                            .to_lowercase();
-                        if let Ok(mut tracker) = flip_tracker_ws.lock() {
-                            let now = Instant::now();
-                            tracker.insert(key, (flip.clone(), 0, now, now));
+                    // Store flip in tracker keyed by its auction id so ItemPurchased /
+                    // ItemSold webhooks can include profit without two same-name flips
+                    // colliding.
+                    match flip_tracker_key(&flip) {
+                        Some(key) => {
+                            if let Ok(mut tracker) = flip_tracker_ws.lock() {
+                                let now = Instant::now();
+                                tracker.insert(key, (flip.clone(), 0, now, now));
+                            }
+                        }
+                        None => {
+                            debug!(
+                                "[FlipTracker] Flip for '{}' has no auction id — not tracking",
+                                flip.item_name
+                            );
                         }
                     }
 
@@ -5037,41 +5520,36 @@ async fn main() -> Result<()> {
                                     // We do NOT compare against the current createAuction
                                     // sell price — COFL may recommend a different sell price
                                     // than the original target, and that is fine.
-                                    let skip_negative = {
-                                        let key = item_name.to_lowercase();
-                                        match flip_tracker_ws.lock() {
-                                            Ok(tracker) => {
-                                                if let Some(entry) = tracker.get(&key) {
-                                                    let buy_price = entry.1;
-                                                    let target = entry.0.target;
-                                                    if buy_price > 0 && target > 0 {
-                                                        let ah_fee = calculate_ah_fee(target);
-                                                        let expected_profit = target as i64
-                                                            - buy_price as i64
-                                                            - ah_fee as i64;
-                                                        if expected_profit < 0 {
-                                                            let loss_amount = expected_profit.abs();
-                                                            warn!("[createAuction] Skipping originally-unprofitable flip: {} — target {} - buy {} - fee {} = {} coins",
-                                                                item_name, target, buy_price, ah_fee, expected_profit);
-                                                            let baf_msg = format!(
-                                                                "§f[§4BAF§f]: §c❌ Skipping AH listing: §r{}§r §7— original flip would lose §c{}§7 coins",
-                                                                item_name, format_coins(loss_amount)
-                                                            );
-                                                            print_mc_chat(&baf_msg);
-                                                            let _ = chat_tx_ws.send(baf_msg);
-                                                            true
-                                                        } else {
-                                                            false
-                                                        }
-                                                    } else {
-                                                        false
-                                                    }
+                                    let skip_negative = match tracked_flip_by_item_name(
+                                        &flip_tracker_ws,
+                                        &item_name,
+                                    ) {
+                                        Some((flip, buy_price)) => {
+                                            let target = flip.target;
+                                            if buy_price > 0 && target > 0 {
+                                                let ah_fee = calculate_ah_fee(target);
+                                                let expected_profit = target as i64
+                                                    - buy_price as i64
+                                                    - ah_fee as i64;
+                                                if expected_profit < 0 {
+                                                    let loss_amount = expected_profit.abs();
+                                                    warn!("[createAuction] Skipping originally-unprofitable flip: {} — target {} - buy {} - fee {} = {} coins",
+                                                        item_name, target, buy_price, ah_fee, expected_profit);
+                                                    let baf_msg = format!(
+                                                        "§f[§4BAF§f]: §c❌ Skipping AH listing: §r{}§r §7— original flip would lose §c{}§7 coins",
+                                                        item_name, format_coins(loss_amount)
+                                                    );
+                                                    print_mc_chat(&baf_msg);
+                                                    let _ = chat_tx_ws.send(baf_msg);
+                                                    true
                                                 } else {
                                                     false
                                                 }
+                                            } else {
+                                                false
                                             }
-                                            Err(_) => false,
                                         }
+                                        None => false,
                                     };
 
                                     if skip_negative {
@@ -5332,6 +5810,19 @@ async fn main() -> Result<()> {
                         } else {
                             info!("[LicenseDetect] No license entries matched but license already handled");
                         }
+                    }
+                }
+                CoflEvent::RelistInstructions(v) => {
+                    let queued = enqueue_relist_instructions(
+                        &v,
+                        &bot_client_for_ws,
+                        &command_queue_clone,
+                        &config_clone,
+                        &flip_tracker_ws,
+                        &mut recent_relist_requests,
+                    );
+                    if queued > 0 {
+                        info!("[RelistFinder] Queued {} relist command(s)", queued);
                     }
                 }
                 CoflEvent::ListInstructions(v) => {
@@ -7298,6 +7789,10 @@ async fn main() -> Result<()> {
                     // listing is still in flight (item leaves inventory once listed).
                     let mut listed_recently: std::collections::HashMap<String, std::time::Instant> =
                         std::collections::HashMap::new();
+                    let mut recent_relist_requests: std::collections::HashMap<
+                        String,
+                        std::time::Instant,
+                    > = std::collections::HashMap::new();
                     let mut backoff = 5u64;
                     loop {
                         // Explicit "/" path: a bare-authority ws URL makes the
@@ -7384,7 +7879,22 @@ async fn main() -> Result<()> {
                                                 _ => continue,
                                             };
                                             let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { continue };
-                                            if v.get("type").and_then(|t| t.as_str()) != Some("listInstructions") { continue; }
+                                            let msg_type = v.get("type").and_then(|t| t.as_str());
+                                            if msg_type == Some("relistInstructions") {
+                                                let queued = enqueue_relist_instructions(
+                                                    &v,
+                                                    &bc,
+                                                    &queue,
+                                                    &config_relist,
+                                                    &flip_tracker_list,
+                                                    &mut recent_relist_requests,
+                                                );
+                                                if queued > 0 {
+                                                    info!("[RelistFinder] Queued {} relist command(s) from lister socket", queued);
+                                                }
+                                                continue;
+                                            }
+                                            if msg_type != Some("listInstructions") { continue; }
                                             // Force responses explain every skipped item — surface that.
                                             if let Some(sk) = v.get("skipped").and_then(|s| s.as_array()) {
                                                 for s in sk {
@@ -7435,13 +7945,11 @@ async fn main() -> Result<()> {
                                                 // Send itemUuid and flipUuid so the finder can
                                                 // update its self-listing guard and listing UUIDs.
                                                 let item_uuid = it.get("uuid").and_then(|x| x.as_str()).map(String::from);
-                                                let flip_uuid = {
-                                                    let needle = clean.to_lowercase();
-                                                    // Access the entry while the guard is alive and clone the
-                                                    // uuid out — a reference into the map can't outlive the lock.
-                                                    flip_tracker_list.lock().ok()
-                                                        .and_then(|ft| ft.get(&needle).and_then(|entry| entry.0.uuid.clone()))
-                                                };
+                                                let flip_uuid = tracked_flip_by_item_name(
+                                                    &flip_tracker_list,
+                                                    &clean,
+                                                )
+                                                .and_then(|(flip, _)| flip.uuid);
                                                 let listed_msg = serde_json::json!({
                                                     "type": "listed",
                                                     "auctionUuid": null,
@@ -7738,7 +8246,7 @@ mod tests {
             .checked_sub(bought_ago)
             .expect("monotonic room");
         let mut map = HashMap::new();
-        map.insert("hyperion".to_string(), (flip.clone(), 800u64, then, then));
+        map.insert("uuid-1".to_string(), (flip.clone(), 800u64, then, then));
         map.insert(
             "never bought".to_string(),
             (flip.clone(), 0u64, Instant::now(), Instant::now()),
@@ -7749,8 +8257,9 @@ mod tests {
         let restored = restore_flip_tracker(&path, "tester");
 
         assert_eq!(restored.len(), 1, "only bought flips are persisted");
-        let (rflip, buy_price, purchased, _received) =
-            restored.get("hyperion").expect("bought flip restored");
+        let (rflip, buy_price, purchased, _received) = restored
+            .get("uuid-1")
+            .expect("bought flip restored by auction id");
         assert_eq!(*buy_price, 800);
         assert_eq!(rflip.uuid.as_deref(), Some("uuid-1"));
         // The sell clock keeps running from the real purchase, not from now.
@@ -7943,5 +8452,122 @@ mod tests {
             super::resolve_purchase_times(event_now_ms, received_age_ms, None).1,
             event_now_ms
         );
+    }
+
+    #[test]
+    fn active_auctions_from_cache_filters_active_only() {
+        let cached = r#"[
+            {"item_name":"Hyperion","status":"active","starting_bid":100},
+            {"item_name":"Hyperion","status":"sold","starting_bid":100},
+            {"item_name":"Aspect","status":"active","starting_bid":70},
+            {"item_name":"Bad","status":"expired","starting_bid":5}
+        ]"#;
+        let active = super::active_auctions_from_cache(cached).unwrap();
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0]["item_name"], "Hyperion");
+        assert_eq!(active[1]["starting_bid"], 70);
+        assert!(super::active_auctions_from_cache("not json").is_none());
+    }
+
+    #[test]
+    fn flip_tracker_keys_by_auction_id_and_survives_relist() {
+        use frikadellen_baf::types::Flip;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+
+        let flip = |uuid: &str| Flip {
+            item_name: "Hyperion".to_string(),
+            starting_bid: 100,
+            target: 1_000,
+            finder: None,
+            profit_perc: None,
+            purchase_at_ms: None,
+            uuid: Some(uuid.to_string()),
+            list_at: None,
+        };
+        let now = Instant::now();
+        let mut map = HashMap::new();
+        map.insert(
+            "buy-auction".to_string(),
+            (flip("buy-auction"), 800u64, now, now),
+        );
+        let tracker: super::FlipTrackerMap = Arc::new(Mutex::new(map));
+        // Two same-name flips must not collide: the second uses its own id.
+        tracker.lock().unwrap().insert(
+            "other-buy".to_string(),
+            (flip("other-buy"), 700u64, now, now),
+        );
+        assert_eq!(
+            super::find_purchase_tracker_key(
+                &tracker.lock().unwrap(),
+                Some("buy-auction"),
+                "Hyperion"
+            )
+            .as_deref(),
+            Some("buy-auction")
+        );
+        // A specific id that is not tracked does not guess among duplicates.
+        assert_eq!(
+            super::find_purchase_tracker_key(
+                &tracker.lock().unwrap(),
+                Some("unknown-id"),
+                "Hyperion"
+            ),
+            None
+        );
+
+        // World/party relist re-keys only when one bought entry matches.
+        super::rekey_tracked_flip_on_listing(&tracker, "Hyperion", Some("sell-auction"));
+        {
+            let t = tracker.lock().unwrap();
+            assert!(t.contains_key("buy-auction"));
+            assert!(t.contains_key("other-buy"));
+            assert_eq!(
+                super::find_sold_tracker_key(&t, Some("sell-auction"), "Hyperion"),
+                None
+            );
+        }
+        // Remove the second same-name flip; now the rekey is unambiguous.
+        tracker.lock().unwrap().remove("other-buy");
+        super::rekey_tracked_flip_on_listing(&tracker, "Hyperion", Some("sell-auction"));
+        {
+            let mut t = tracker.lock().unwrap();
+            assert!(t.contains_key("sell-auction"));
+            assert!(!t.contains_key("buy-auction"));
+            let sold_key = super::find_sold_tracker_key(&t, Some("sell-auction"), "Hyperion");
+            assert_eq!(sold_key.as_deref(), Some("sell-auction"));
+            let (sold_flip, buy_price, _, _) = t.remove(&sold_key.unwrap()).unwrap();
+            assert_eq!(sold_flip.uuid.as_deref(), Some("buy-auction"));
+            assert_eq!(buy_price, 800);
+        }
+    }
+
+    #[test]
+    fn resolve_relist_active_bid_uses_uuid_snapshot_prices() {
+        let cached = r#"[
+            {"item_name":"Hyperion","status":"active","starting_bid":100},
+            {"item_name":"Hyperion","status":"active","starting_bid":150},
+            {"item_name":"Hyperion","status":"sold","starting_bid":90},
+            {"item_name":"Aspect","status":"active","starting_bid":70}
+        ]"#;
+        // Finder-supplied price is trusted even without a fresh cache; the
+        // cancel GUI lookup itself rejects a stale item+bid.
+        assert_eq!(
+            super::resolve_relist_active_bid(Some(cached), "Hyperion", 150),
+            Ok(150)
+        );
+        assert_eq!(
+            super::resolve_relist_active_bid(None, "Hyperion", 99),
+            Ok(99)
+        );
+        // Missing price errors instead of guessing when duplicates exist.
+        assert!(super::resolve_relist_active_bid(Some(cached), "Hyperion", 0).is_err());
+        // Unique item resolves even with old_bid=0.
+        assert_eq!(
+            super::resolve_relist_active_bid(Some(cached), "Aspect", 0),
+            Ok(70)
+        );
+        assert!(super::resolve_relist_active_bid(None, "Aspect", 0).is_err());
     }
 }
