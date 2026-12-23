@@ -965,20 +965,22 @@ pub fn next_utc_midnight_unix() -> u64 {
     now + (86400 - secs_since_midnight)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_auction_listed(
     _ingame_name: &str,
     item_name: &str,
     starting_bid: u64,
     duration_hours: u64,
+    auction_uuid: Option<&str>,
     purse: Option<u64>,
     active_listings: usize,
     webhook_url: &str,
 ) {
-    let safe_item = sanitize_item_name(item_name);
+    let safe_item = resolve_icon_tag(item_name, auction_uuid).await;
     let expires_unix = now_unix() + duration_hours * 3600;
     let description = format!(
         "{}\nBIN **{} coins** • **{duration_hours}h** • Expires <t:{expires_unix}:R>\nActive listings **{active_listings}**",
-        item_header(item_name, None, false),
+        item_header(item_name, auction_uuid, false),
         format_number(starting_bid as f64)
     );
 
@@ -1138,21 +1140,20 @@ pub async fn send_webhook_no_cookie(
     post_embed_with_content(webhook_url, ping.as_deref(), payload).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_auction_cancelled(
     _ingame_name: &str,
     item_name: &str,
     starting_bid: u64,
+    auction_uuid: Option<&str>,
     purse: Option<u64>,
     remaining_listings: usize,
     webhook_url: &str,
 ) {
-    // Same tag resolution the flip webhooks use — `sanitize_item_name` derives a
-    // bogus tag for pets and reforged/starred gear, which coflnet answers with a
-    // 500 and Discord renders as a blank thumbnail.
-    let safe_item = resolve_icon_tag(item_name, None).await;
+    let safe_item = resolve_icon_tag(item_name, auction_uuid).await;
     let description = format!(
         "{}\nStarting bid **{} coins** • Listings left **{remaining_listings}**",
-        item_header(item_name, None, false),
+        item_header(item_name, auction_uuid, false),
         format_number(starting_bid as f64)
     );
 
