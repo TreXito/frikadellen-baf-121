@@ -1436,6 +1436,7 @@ fn format_ts_ms(epoch_ms: i64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn purchase_description(
     item: &str,
     price: u64,

@@ -11014,11 +11014,7 @@ fn remove_cancelled_auction_cache(state: &BotClientState, item_name: &str, start
                     .get("starting_bid")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
-                if starting_bid == 0 || bid == starting_bid {
-                    false
-                } else {
-                    true
-                }
+                starting_bid != 0 && bid != starting_bid
             });
             if arr.len() != before {
                 if let Ok(updated) = serde_json::to_string(&arr) {
@@ -11072,9 +11068,7 @@ fn maybe_schedule_relist_after_cancel(
     cancelled_bid: u64,
 ) {
     let spec = {
-        let mut pending = match state.cancel_auction_relist.write() {
-            guard => guard,
-        };
+        let mut pending = state.cancel_auction_relist.write();
         let matches = pending
             .as_ref()
             .map(|spec| {
