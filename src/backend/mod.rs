@@ -435,17 +435,16 @@ fn execute_command(action: &str, args: Option<&Value>, deps: &BackendDeps) -> (b
                 return (false, "missing discord_id".to_string());
             };
             // Persist the owner's Discord id so ownership survives restarts.
-            match deps.config_loader.load() {
-                Ok(mut cfg) => {
-                    cfg.discord_id = Some(id.to_string());
-                    if let Err(e) = deps.config_loader.save(&cfg) {
-                        return (false, format!("failed to save config: {}", e));
-                    }
+            match deps
+                .config_loader
+                .update_property(|cfg| cfg.discord_id = Some(id.to_string()))
+            {
+                Ok(()) => {
                     deps.linked.store(true, Ordering::Relaxed);
                     info!("[Backend] Linked — saved discord_id {} to config", id);
                     (true, "linked; discord_id saved to config".to_string())
                 }
-                Err(e) => (false, format!("failed to load config: {}", e)),
+                Err(e) => (false, format!("failed to update config: {}", e)),
             }
         }
         // Backend-only toggles controlled solely from the operator backend.
@@ -606,7 +605,7 @@ fn execute_command(action: &str, args: Option<&Value>, deps: &BackendDeps) -> (b
             warn!("[Backend] shutdown requested by operator — exiting");
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_millis(500));
-                std::process::exit(0);
+                crate::logging::exit_process(0);
             });
             (true, "shutting down".to_string())
         }

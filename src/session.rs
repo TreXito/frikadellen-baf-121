@@ -25,7 +25,11 @@ pub fn account_switch_marker_path() -> PathBuf {
 /// before they restart the process.
 pub fn write_account_switch_marker(ign: &str) {
     let v = serde_json::json!({ "ign": ign });
-    if let Err(e) = std::fs::write(account_switch_marker_path(), v.to_string()) {
+    if let Err(e) = crate::utils::write_atomic(
+        &account_switch_marker_path(),
+        v.to_string().as_bytes(),
+        false,
+    ) {
         tracing::warn!(
             "[AccountSwitch] Failed to write account-switch marker: {}",
             e

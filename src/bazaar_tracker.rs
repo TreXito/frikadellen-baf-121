@@ -56,6 +56,59 @@ pub struct BazaarOrderTracker {
     /// re-add an order present in this map (within [`CANCEL_SUPPRESS_SECS`]) so a
     /// just-cancelled order does not flicker back into the web panel.
     pending_cancels: Arc<RwLock<HashMap<(String, bool), Instant>>>,
+    /// What the last reads of the in-game orders window showed.
+    scan: Arc<RwLock<OrderScan>>,
+}
+
+/// Result of reading the in-game orders window. Unlike the `"filled"` status,
+/// which depends on a chat line and is lost when an order is re-added or ages
+/// out, this comes from the window itself.
+#[derive(Default)]
+struct OrderScan {
+    last: Option<Instant>,
+    /// Since when every read has shown at least one order waiting to be claimed.
+    unclaimed_since: Option<Instant>,
+}
+
+/// A filled order still unclaimed after this long means claiming is not working.
+const UNCLAIMED_LIMIT_SECS: u64 = 150;
+/// Orders window not read for this long: the bot cannot know what is unclaimed.
+const SCAN_STALE_SECS: u64 = 300;
+/// Longest gap between routine order-window visits; well inside
+/// `SCAN_STALE_SECS` so buying never stalls on an old read.
+const ORDER_VISIT_SECS: u64 = 150;
+/// Inventory slots bazaar buys must leave free for AH flips and claims.
+pub const BAZAAR_BUY_MIN_FREE_SLOTS: u8 = 10;
+/// Smaller buy orders are skipped. Small orders are a large share of the
+/// recommendations and a small share of the profit, for the same menu work.
+pub const BAZAAR_BUY_MIN_VALUE: f64 = 250_000.0;
+
+/// The account's bazaar order limit (21, or more with Bazaar Flipper
+/// upgrades), updated from Hypixel's "You reached your maximum of N Bazaar
+/// orders!" message.
+pub static BAZAAR_ORDER_LIMIT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(21);
+
+/// Order slots kept free of new buy orders, so items that were bought can
+/// always be listed. Without them, sell offers are refused at the 21-order
+/// limit and bought items get stuck in the inventory.
+const SELL_RESERVED_SLOTS: usize = 2;
+
+/// Record the limit named in a "You reached your maximum of N Bazaar orders!"
+/// chat message.
+pub fn note_order_limit_message(message: &str) {
+    if let Some(limit) = parse_order_limit(message) {
+        BAZAAR_ORDER_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn parse_order_limit(message: &str) -> Option<usize> {
+    message
+        .split("maximum of ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|n| (10..=100).contains(n))
 }
 
 impl BazaarOrderTracker {
@@ -65,6 +118,7 @@ impl BazaarOrderTracker {
             last_buy_costs: Arc::new(RwLock::new(HashMap::new())),
             bz_list_profits: Arc::new(RwLock::new(HashMap::new())),
             pending_cancels: Arc::new(RwLock::new(HashMap::new())),
+            scan: Arc::new(RwLock::new(OrderScan::default())),
         };
         tracker.load_from_disk();
         tracker
@@ -79,6 +133,7 @@ impl BazaarOrderTracker {
             last_buy_costs: Arc::new(RwLock::new(HashMap::new())),
             bz_list_profits: Arc::new(RwLock::new(HashMap::new())),
             pending_cancels: Arc::new(RwLock::new(HashMap::new())),
+            scan: Arc::new(RwLock::new(OrderScan::default())),
         }
     }
 
@@ -129,17 +184,52 @@ impl BazaarOrderTracker {
         self.save_orders_to_disk();
     }
 
-    /// Remove a matching order (on collect or cancel) and return its data
-    /// so the caller can use price/amount for profit calculation.
+    /// Remove a cancelled order and return its data. With several orders for
+    /// the same item, takes the oldest still-open one (cancels hit stale
+    /// orders), else the oldest.
     pub fn remove_order(&self, item_name: &str, is_buy_order: bool) -> Option<TrackedBazaarOrder> {
+        self.remove_best_match(item_name, is_buy_order, None, false)
+    }
+
+    /// Remove a collected order and return its data. A partial claim
+    /// (`amount` under the order's) returns the order but keeps tracking it:
+    /// the rest is still open in game and holds an order slot.
+    /// With several orders for the same item it prefers one of `amount` units,
+    /// then one marked filled, then the oldest. (It used to take the newest, so a claim of
+    /// "2x Packmaster Shard bought for 2,077,504 each" picked up a newer
+    /// order's 2,000,002 price.)
+    pub fn remove_collected_order(
+        &self,
+        item_name: &str,
+        is_buy_order: bool,
+        amount: Option<u64>,
+    ) -> Option<TrackedBazaarOrder> {
+        // A partial claim leaves the rest of the order open: keep it.
+        if let Some(claimed) = amount {
+            let key = normalize_for_match(item_name);
+            let orders = self.orders.read();
+            let best = best_match(&orders, &key, is_buy_order, amount, true)
+                .and_then(|pos| orders.get(pos))
+                .filter(|o| o.status == "open" && claimed < o.amount)
+                .cloned();
+            drop(orders);
+            if best.is_some() {
+                return best;
+            }
+        }
+        self.remove_best_match(item_name, is_buy_order, amount, true)
+    }
+
+    fn remove_best_match(
+        &self,
+        item_name: &str,
+        is_buy_order: bool,
+        amount: Option<u64>,
+        prefer_filled: bool,
+    ) -> Option<TrackedBazaarOrder> {
+        let key = normalize_for_match(item_name);
         let mut orders = self.orders.write();
-        let result = orders
-            .iter()
-            .rposition(|o| {
-                (o.status == "open" || o.status == "filled")
-                    && o.is_buy_order == is_buy_order
-                    && normalize_for_match(&o.item_name) == normalize_for_match(item_name)
-            })
+        let result = best_match(&orders, &key, is_buy_order, amount, prefer_filled)
             .map(|pos| orders.remove(pos));
         drop(orders);
         self.save_orders_to_disk();
@@ -182,6 +272,94 @@ impl BazaarOrderTracker {
     /// is nothing to collect.
     pub fn has_filled_orders(&self) -> bool {
         self.orders.read().iter().any(|o| o.status == "filled")
+    }
+
+    /// Record a read of the in-game orders window.
+    pub fn note_scan(&self, claimable: usize) {
+        self.note_scan_at(claimable, Instant::now());
+    }
+
+    /// A claim went through, so claiming works: restart the "unclaimed" clock.
+    /// Restarted, not cleared, so the visit for what is left stays due. Big
+    /// lots fill in pieces and nearly every read shows something claimable;
+    /// without this, buying stopped after 150 s of healthy claiming.
+    pub fn note_claimed(&self) {
+        self.note_claimed_at(Instant::now());
+    }
+
+    fn note_claimed_at(&self, now: Instant) {
+        let mut scan = self.scan.write();
+        if scan.unclaimed_since.is_some() {
+            scan.unclaimed_since = Some(now);
+        }
+    }
+
+    fn note_scan_at(&self, claimable: usize, now: Instant) {
+        if claimable == 0 {
+            // Nothing in the window is filled, so a "filled" mark is wrong
+            // (put on another order of the same item, or already claimed).
+            // It would block buying until the order is gone.
+            let mut orders = self.orders.write();
+            for o in orders.iter_mut().filter(|o| o.status == "filled") {
+                o.status = "open".to_string();
+            }
+            drop(orders);
+        }
+        let mut scan = self.scan.write();
+        scan.last = Some(now);
+        scan.unclaimed_since = if claimable == 0 {
+            None
+        } else {
+            scan.unclaimed_since.or(Some(now))
+        };
+    }
+
+    /// Whether a routine look at the orders window is worth the clicks: an
+    /// order is known or seen to be filled, or the window was last read
+    /// `ORDER_VISIT_SECS` ago (or never). Visiting after every AH flip window
+    /// finds nothing to do about half the time. A
+    /// "filled" chat message still queues a visit at once.
+    pub fn order_visit_due(&self) -> bool {
+        self.order_visit_due_at(Instant::now())
+    }
+
+    fn order_visit_due_at(&self, now: Instant) -> bool {
+        if self.has_filled_orders() {
+            return true;
+        }
+        let scan = self.scan.read();
+        scan.unclaimed_since.is_some()
+            || scan
+                .last
+                .is_none_or(|t| now.saturating_duration_since(t).as_secs() >= ORDER_VISIT_SECS)
+    }
+
+    /// Why no new bazaar BUY may be placed right now, if anything blocks it.
+    /// Until the orders window has been read once, buying stays blocked.
+    pub fn buy_block_reason(&self, empty_slots: u8) -> Option<&'static str> {
+        self.buy_block_reason_at(empty_slots, Instant::now())
+    }
+
+    fn buy_block_reason_at(&self, empty_slots: u8, now: Instant) -> Option<&'static str> {
+        if empty_slots < BAZAAR_BUY_MIN_FREE_SLOTS {
+            return Some("too few free inventory slots");
+        }
+        let limit = BAZAAR_ORDER_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        if self.order_count() + SELL_RESERVED_SLOTS >= limit {
+            return Some("order slots kept free for sell offers");
+        }
+        let scan = self.scan.read();
+        let older = |t: Instant, secs| now.saturating_duration_since(t).as_secs() >= secs;
+        if scan.last.is_none_or(|t| older(t, SCAN_STALE_SECS)) {
+            return Some("orders window not checked recently");
+        }
+        if scan
+            .unclaimed_since
+            .is_some_and(|t| older(t, UNCLAIMED_LIMIT_SECS))
+        {
+            return Some("a filled order is still unclaimed");
+        }
+        None
     }
 
     /// Remove orders older than `max_age_secs` seconds.
@@ -340,15 +518,29 @@ impl BazaarOrderTracker {
         self.save_buy_costs_to_disk();
     }
 
-    /// Consume and return the stored buy cost for an item (if any).
-    /// Used when a sell offer is collected to compute profit/loss.
-    pub fn take_buy_cost(&self, item_name: &str) -> Option<(f64, u64)> {
-        let result = self
-            .last_buy_costs
-            .write()
-            .remove(&normalize_for_match(item_name));
+    /// Consume `units` of the stored buy cost for an item and return
+    /// (price_per_unit, units taken), None when nothing is stored. Only the
+    /// sold units leave the pool, so a partial sell leaves the rest's cost for
+    /// the next sell (the whole pool used to go at the first partial sell).
+    /// Fallback only: `bazaar_ledger` has the exact FIFO cost.
+    pub fn take_buy_cost(&self, item_name: &str, units: u64) -> Option<(f64, u64)> {
+        let key = normalize_for_match(item_name);
+        let mut costs = self.last_buy_costs.write();
+        let (ppu, pooled) = *costs.get(&key)?;
+        if pooled == 0 {
+            // An empty pool is no cost basis (it would book the proceeds as profit).
+            costs.remove(&key);
+            return None;
+        }
+        let taken = units.min(pooled);
+        if taken >= pooled {
+            costs.remove(&key);
+        } else if let Some(entry) = costs.get_mut(&key) {
+            entry.1 = pooled - taken;
+        }
+        drop(costs);
         self.save_buy_costs_to_disk();
-        result
+        Some((ppu, taken))
     }
 
     /// Replace the per-item profit map with data parsed from `/cofl bz l`.
@@ -362,8 +554,9 @@ impl BazaarOrderTracker {
     }
 
     /// Return the total profit for an item from the latest `/cofl bz l` data.
-    /// Used as a fallback when local buy-cost tracking has no data for a sell.
-    /// Returns the profit exactly as shown in the `/cofl bz l` list for that item.
+    /// This is Coflnet's CUMULATIVE profit over all of the item's recent
+    /// flips, so it is not the profit of any one sale and must not be reported
+    /// as one (it was, and double-counted in the digest).
     pub fn get_bz_list_profit(&self, item_name: &str) -> Option<i64> {
         let key = normalize_for_match(item_name);
         let data = self.bz_list_profits.read();
@@ -389,7 +582,7 @@ impl BazaarOrderTracker {
             }
             match serde_json::to_string(&orders) {
                 Ok(json) => {
-                    if let Err(e) = std::fs::write(&path, json) {
+                    if let Err(e) = crate::utils::write_atomic(&path, json.as_bytes(), false) {
                         warn!("[BazaarTracker] Failed to write {}: {}", path.display(), e);
                     }
                 }
@@ -411,7 +604,7 @@ impl BazaarOrderTracker {
             }
             match serde_json::to_string(&costs) {
                 Ok(json) => {
-                    if let Err(e) = std::fs::write(&path, json) {
+                    if let Err(e) = crate::utils::write_atomic(&path, json.as_bytes(), false) {
                         warn!("[BazaarTracker] Failed to write {}: {}", path.display(), e);
                     }
                 }
@@ -472,6 +665,35 @@ impl Default for BazaarOrderTracker {
     }
 }
 
+/// Index of the tracked order a claim or cancel most likely belongs to.
+fn best_match(
+    orders: &[TrackedBazaarOrder],
+    key: &str,
+    is_buy_order: bool,
+    amount: Option<u64>,
+    prefer_filled: bool,
+) -> Option<usize> {
+    // Lower is better: (amount mismatch, status rank, placed_at, index).
+    orders
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            (o.status == "open" || o.status == "filled")
+                && o.is_buy_order == is_buy_order
+                && normalize_for_match(&o.item_name) == key
+        })
+        .min_by_key(|(i, o)| {
+            let filled = o.status == "filled";
+            let status_rank = if filled == prefer_filled { 0 } else { 1 };
+            let amount_rank = match amount {
+                Some(a) if a != o.amount => 1,
+                _ => 0,
+            };
+            (amount_rank, status_rank, o.placed_at, *i)
+        })
+        .map(|(i, _)| i)
+}
+
 fn normalize_for_match(name: &str) -> String {
     name.to_lowercase().trim().to_string()
 }
@@ -495,6 +717,108 @@ mod tests {
         assert!(removed.is_some());
         assert_eq!(removed.unwrap().amount, 4);
         assert_eq!(tracker.get_orders().len(), 0);
+    }
+
+    #[test]
+    fn buys_blocked_until_orders_are_read_and_claimed() {
+        use std::time::Duration;
+        let tracker = BazaarOrderTracker::new_in_memory();
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        assert!(tracker.buy_block_reason_at(36, t0).is_some());
+        tracker.note_scan_at(1, t0);
+        assert!(tracker.buy_block_reason_at(36, at(100)).is_none());
+        // Still unclaimed on a later read: the clock keeps running.
+        tracker.note_scan_at(1, at(120));
+        assert!(tracker.buy_block_reason_at(36, at(160)).is_some());
+        // Claimed: buying resumes.
+        tracker.note_scan_at(0, at(180));
+        assert!(tracker.buy_block_reason_at(36, at(181)).is_none());
+        // No reads any more: stop.
+        assert!(tracker.buy_block_reason_at(36, at(480)).is_some());
+    }
+
+    #[test]
+    fn a_successful_claim_restarts_the_unclaimed_clock() {
+        use std::time::Duration;
+        let tracker = BazaarOrderTracker::new_in_memory();
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        // Nothing claimable yet: a claim must not start the clock.
+        tracker.note_scan_at(0, t0);
+        tracker.note_claimed_at(at(1));
+        assert!(tracker.buy_block_reason_at(36, at(170)).is_none());
+        // A big lot fills in pieces: each read shows more, each claim works.
+        tracker.note_scan_at(1, at(180));
+        tracker.note_claimed_at(at(300));
+        tracker.note_scan_at(1, at(320));
+        assert!(tracker.buy_block_reason_at(36, at(400)).is_none());
+        // Claims stop working: buying stops too.
+        tracker.note_scan_at(1, at(440));
+        assert!(tracker.buy_block_reason_at(36, at(460)).is_some());
+    }
+
+    #[test]
+    fn buys_blocked_when_inventory_is_low() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        tracker.note_scan(0);
+        assert!(tracker
+            .buy_block_reason(BAZAAR_BUY_MIN_FREE_SLOTS)
+            .is_none());
+        assert!(tracker
+            .buy_block_reason(BAZAAR_BUY_MIN_FREE_SLOTS - 1)
+            .is_some());
+    }
+
+    #[test]
+    fn buys_keep_order_slots_free_for_sells() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        tracker.note_scan(0);
+        let limit = BAZAAR_ORDER_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        for i in 0..limit - SELL_RESERVED_SLOTS - 1 {
+            tracker.add_order(format!("Item {i}"), 1, 1.0, true);
+        }
+        assert!(tracker.buy_block_reason(30).is_none());
+        tracker.add_order("One more".into(), 1, 1.0, false);
+        assert_eq!(
+            tracker.buy_block_reason(30),
+            Some("order slots kept free for sell offers")
+        );
+    }
+
+    #[test]
+    fn order_limit_is_read_from_chat() {
+        assert_eq!(
+            parse_order_limit("[Bazaar] You reached your maximum of 28 Bazaar orders!"),
+            Some(28)
+        );
+        assert_eq!(
+            parse_order_limit("[Bazaar] You reached your maximum of Bazaar orders!"),
+            None
+        );
+    }
+
+    #[test]
+    fn order_visits_only_when_something_to_do() {
+        use std::time::Duration;
+        let tracker = BazaarOrderTracker::new_in_memory();
+        let start = Instant::now();
+        assert!(tracker.order_visit_due_at(start), "never read yet");
+        tracker.note_scan_at(0, start);
+        assert!(!tracker.order_visit_due_at(start + Duration::from_secs(60)));
+        assert!(tracker.order_visit_due_at(start + Duration::from_secs(ORDER_VISIT_SECS)));
+        tracker.note_scan_at(1, start);
+        assert!(
+            tracker.order_visit_due_at(start + Duration::from_secs(1)),
+            "claimable seen"
+        );
+        tracker.note_scan_at(0, start);
+        tracker.add_order("Diamond".into(), 64, 100.0, true);
+        tracker.mark_filled("Diamond", true);
+        assert!(
+            tracker.order_visit_due_at(start + Duration::from_secs(1)),
+            "filled in chat"
+        );
     }
 
     #[test]
@@ -591,27 +915,27 @@ mod tests {
         let tracker = BazaarOrderTracker::new_in_memory();
         tracker.record_buy_cost("Enchanted Coal Block", 500.0, 10);
 
-        let cost = tracker.take_buy_cost("Enchanted Coal Block");
+        let cost = tracker.take_buy_cost("Enchanted Coal Block", 10);
         assert!(cost.is_some());
         let (ppu, amt) = cost.unwrap();
         assert_eq!(ppu, 500.0);
         assert_eq!(amt, 10);
 
         // Second take returns None (consumed).
-        assert!(tracker.take_buy_cost("Enchanted Coal Block").is_none());
+        assert!(tracker.take_buy_cost("Enchanted Coal Block", 10).is_none());
     }
 
     #[test]
     fn take_buy_cost_case_insensitive() {
         let tracker = BazaarOrderTracker::new_in_memory();
         tracker.record_buy_cost("Enchanted Coal Block", 500.0, 10);
-        assert!(tracker.take_buy_cost("enchanted coal block").is_some());
+        assert!(tracker.take_buy_cost("enchanted coal block", 10).is_some());
     }
 
     #[test]
     fn take_buy_cost_returns_none_when_missing() {
         let tracker = BazaarOrderTracker::new_in_memory();
-        assert!(tracker.take_buy_cost("Nonexistent").is_none());
+        assert!(tracker.take_buy_cost("Nonexistent", 1).is_none());
     }
 
     #[test]
@@ -622,7 +946,7 @@ mod tests {
         // Simulate sell offer collected: 10x Coal @ 600 coins/unit
         let sell_ppu = 600.0;
         let sell_amount = 10u64;
-        let (buy_ppu, buy_amount) = tracker.take_buy_cost("Coal").unwrap();
+        let (buy_ppu, buy_amount) = tracker.take_buy_cost("Coal", sell_amount).unwrap();
         let profit = (sell_ppu * sell_amount as f64) - (buy_ppu * buy_amount as f64);
         assert_eq!(profit, 1000.0);
     }
@@ -634,7 +958,7 @@ mod tests {
         tracker.record_buy_cost("Coal", 500.0, 10);
         tracker.record_buy_cost("Coal", 500.0, 10);
         // Sell 20x Coal @ 600 coins/unit
-        let (buy_ppu, buy_amount) = tracker.take_buy_cost("Coal").unwrap();
+        let (buy_ppu, buy_amount) = tracker.take_buy_cost("Coal", 20).unwrap();
         assert_eq!(buy_amount, 20);
         assert!((buy_ppu - 500.0).abs() < 0.01);
         let sell_total = 600.0 * 20.0;
@@ -650,10 +974,112 @@ mod tests {
         // Buy 10 @ 500/unit, then 10 @ 510/unit
         tracker.record_buy_cost("Diamond", 500.0, 10);
         tracker.record_buy_cost("Diamond", 510.0, 10);
-        let (buy_ppu, buy_amount) = tracker.take_buy_cost("Diamond").unwrap();
+        let (buy_ppu, buy_amount) = tracker.take_buy_cost("Diamond", 20).unwrap();
         assert_eq!(buy_amount, 20);
         // Weighted avg = (500*10 + 510*10) / 20 = 10100 / 20 = 505
         assert!((buy_ppu - 505.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn partial_sell_keeps_rest_of_pooled_cost() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        tracker.record_buy_cost("vampiric vitality v", 229_000.0, 2);
+        assert_eq!(
+            tracker.take_buy_cost("Vampiric Vitality V", 1),
+            Some((229_000.0, 1))
+        );
+        // The second unit still has its cost.
+        assert_eq!(
+            tracker.take_buy_cost("Vampiric Vitality V", 1),
+            Some((229_000.0, 1))
+        );
+        assert!(tracker.take_buy_cost("Vampiric Vitality V", 1).is_none());
+        // Selling more than pooled takes what is there.
+        tracker.record_buy_cost("Coal", 5.0, 3);
+        assert_eq!(tracker.take_buy_cost("Coal", 10), Some((5.0, 3)));
+        assert!(tracker.take_buy_cost("Coal", 1).is_none());
+    }
+
+    fn push_order(tracker: &BazaarOrderTracker, amount: u64, ppu: f64, status: &str, at: u64) {
+        tracker.orders.write().push(TrackedBazaarOrder {
+            item_name: "Packmaster Shard".into(),
+            amount,
+            price_per_unit: ppu,
+            is_buy_order: true,
+            status: status.into(),
+            placed_at: at,
+        });
+    }
+
+    #[test]
+    fn collected_order_prefers_amount_then_filled_then_oldest() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        push_order(&tracker, 2, 2_077_504.0, "open", 100);
+        push_order(&tracker, 2, 2_000_002.0, "open", 200);
+        push_order(&tracker, 4, 1_900_000.0, "filled", 300);
+        // Amount 2 matches the two older ones: oldest first, not the newest.
+        let o = tracker
+            .remove_collected_order("Packmaster Shard", true, Some(2))
+            .unwrap();
+        assert_eq!(o.price_per_unit, 2_077_504.0);
+        // Unknown amount: the one marked filled wins.
+        let o = tracker
+            .remove_collected_order("packmaster shard", true, None)
+            .unwrap();
+        assert_eq!(o.price_per_unit, 1_900_000.0);
+        let o = tracker
+            .remove_collected_order("Packmaster Shard", true, Some(64))
+            .unwrap();
+        assert_eq!(o.price_per_unit, 2_000_002.0);
+        assert_eq!(tracker.order_count(), 0);
+        assert!(tracker
+            .remove_collected_order("Packmaster Shard", true, None)
+            .is_none());
+    }
+
+    #[test]
+    fn partial_claim_keeps_the_order() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        push_order(&tracker, 10, 5.0, "open", 100);
+        let o = tracker
+            .remove_collected_order("Packmaster Shard", true, Some(4))
+            .unwrap();
+        assert_eq!((o.amount, o.price_per_unit), (10, 5.0));
+        assert_eq!(tracker.order_count(), 1, "6 units are still on order");
+        // The rest filled ("Filled 10/10"): gone.
+        assert!(tracker
+            .remove_collected_order("Packmaster Shard", true, Some(10))
+            .is_some());
+        assert_eq!(tracker.order_count(), 0);
+        // Hypixel said it filled: gone whatever amount the window showed.
+        push_order(&tracker, 10, 5.0, "filled", 100);
+        tracker.remove_collected_order("Packmaster Shard", true, Some(4));
+        assert_eq!(tracker.order_count(), 0);
+    }
+
+    #[test]
+    fn window_without_claimable_orders_clears_filled_marks() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        push_order(&tracker, 10, 5.0, "filled", 100);
+        tracker.note_scan(1);
+        assert!(tracker.has_filled_orders());
+        tracker.note_scan(0);
+        assert!(!tracker.has_filled_orders());
+        assert_eq!(tracker.order_count(), 1);
+    }
+
+    #[test]
+    fn cancelled_order_is_oldest_open() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        push_order(&tracker, 2, 1.0, "filled", 100);
+        push_order(&tracker, 2, 2.0, "open", 200);
+        push_order(&tracker, 2, 3.0, "open", 300);
+        assert_eq!(
+            tracker
+                .remove_order("Packmaster Shard", true)
+                .map(|o| o.price_per_unit),
+            Some(2.0)
+        );
     }
 
     #[test]

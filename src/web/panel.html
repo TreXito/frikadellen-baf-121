@@ -477,7 +477,8 @@ input[type=number]::-webkit-inner-spin-button{opacity:.35}
   .ctl-hero .btn-download{margin-left:0;flex-basis:100%}
   .inv-grid{gap:3px}
   .inv-slot{border-radius:7px}
-  .chat-box{min-height:0;height:380px}
+  .chat-card .chat-box,.chat-box{flex:none;min-height:420px;height:62vh}
+  .chat-messages{font-size:.86rem;padding:12px 14px}
   .card{padding:16px}
   .auction-table{font-size:.8rem}
   .auction-table td{padding:8px 6px}
@@ -555,7 +556,7 @@ input[type=number]::-webkit-inner-spin-button{opacity:.35}
             <input type="text" id="li-item-name" readonly style="opacity:.7;cursor:default">
         </div>
         <div class="modal-field">
-            <label>BIN price (coins)</label>
+            <label id="li-price-label">BIN price (coins)</label>
             <!-- Deliberately type=text: type=number rejects "80m" outright and
                  hands back an empty value, so shorthand could never reach the
                  parser. inputmode keeps the numeric keypad on phones. -->
@@ -654,6 +655,7 @@ input[type=number]::-webkit-inner-spin-button{opacity:.35}
             <div class="status-item"><div class="label">Purse</div><div class="value" id="s-purse">—</div></div>
             <div class="status-item"><div class="label">Uptime</div><div class="value" id="s-uptime">—</div></div>
             <div class="status-item"><div class="label">Flips</div><div class="value" id="s-flips" title="">—</div></div>
+            <div class="status-item"><div class="label">Reaction</div><div class="value" id="s-reaction" title="Time from a flip arriving to /viewauction being sent (the part the bot controls; network to Hypixel not included)">—</div></div>
         </div>
         <h3 class="sub-h">Accounts</h3>
         <div class="account-list" id="account-list">
@@ -735,9 +737,10 @@ input[type=number]::-webkit-inner-spin-button{opacity:.35}
             <canvas id="chart-ah"></canvas>
         </div>
         <div class="profit-stats">
-            <div class="profit-stat-box"><div class="label">Profit</div><div class="value" id="ah-profit-total">0</div></div>
+            <div class="profit-stat-box"><div class="label">Profit (sold, after fees)</div><div class="value" id="ah-profit-total">0</div></div>
             <div class="profit-stat-box"><div class="label">Uptime</div><div class="value" id="ah-uptime">—</div></div>
             <div class="profit-stat-box"><div class="label">Per hour</div><div class="value" id="ah-per-hour">0</div></div>
+            <div class="profit-stat-box" id="ah-unrealised-box"><div class="label">Expected from unsold items (not in profit)</div><div class="value" id="ah-unrealised">—</div></div>
         </div>
     </div>
 </div>
@@ -751,6 +754,7 @@ input[type=number]::-webkit-inner-spin-button{opacity:.35}
             <div class="profit-stat-box"><div class="label">Profit</div><div class="value" id="bz-profit-total">0</div></div>
             <div class="profit-stat-box"><div class="label">Uptime</div><div class="value" id="bz-uptime">—</div></div>
             <div class="profit-stat-box"><div class="label">Per hour</div><div class="value" id="bz-per-hour">0</div></div>
+            <div class="profit-stat-box"><div class="label">Sales won / lost</div><div class="value" id="bz-sales">—</div></div>
         </div>
     </div>
 </div>
@@ -797,6 +801,8 @@ input[type=number]::-webkit-inner-spin-button{opacity:.35}
         <button class="btn btn-sm btn-ghost" onclick="loadConfig()"><svg class="i"><use href="#i-refresh"/></svg>Reload</button>
         <button class="btn btn-sm" onclick="saveConfigGUI()"><svg class="i"><use href="#i-save"/></svg>Save</button>
     </div>
+
+    <p class="cfg-help" style="margin:0 4px 12px">Most settings are read once at startup: a change takes effect after the next break or restart. Applied right away: the AH and bazaar flip switches, "Only claim my own auctions", the panel password and the listing duration sent to Coflnet.</p>
 
     <div class="cfg-nav" id="cfg-nav"></div>
     <div id="cfg-groups"></div>
@@ -973,6 +979,17 @@ async function fetchStatus() {
             fEl.textContent = (d.flips_accepted || 0) + ' / ' + (d.flips_dropped || 0) + ' skip';
             fEl.title = d.flip_drop_reason || 'intake healthy';
             fEl.style.color = (d.flips_accepted === 0 && d.flips_dropped > 0) ? 'var(--danger)' : '';
+        }
+        // Bot reaction time: flip received → /viewauction sent.
+        const rEl = $('s-reaction');
+        if (rEl) {
+            const r = d.reaction;
+            const f = v => v < 10 ? v.toFixed(1) : Math.round(v);
+            rEl.textContent = r ? (f(r.p50_ms) + ' ms · p90 ' + f(r.p90_ms)) : '—';
+            rEl.title = r
+                ? 'Flip received → /viewauction sent, last ' + r.samples + ' buys.\nMedian ' + f(r.p50_ms)
+                  + ' ms, p90 ' + f(r.p90_ms) + ' ms, worst ' + f(r.max_ms) + ' ms, last ' + f(r.last_ms) + ' ms.'
+                : 'No buys yet this session.';
         }
         $('tog-anon').checked = d.anonymize_webhook_name;
         isAnonymized = d.anonymize_webhook_name;
@@ -1535,9 +1552,18 @@ function updateListPricePreview() {
         out.textContent = 'Not a valid amount';
         out.style.color = 'var(--danger)';
     } else {
-        out.textContent = '= ' + value.toLocaleString('en-US') + ' coins';
+        const n = listItemStackCount();
+        out.textContent = '= ' + value.toLocaleString('en-US') + ' coins' +
+            (n > 1 ? ' for all ' + n + ' (' + Math.floor(value / n).toLocaleString('en-US') + ' each)' : '');
         out.style.color = 'var(--text-dim)';
     }
+}
+
+// Stack size of the slot being listed. For a stack the price typed is the
+// TOTAL for the whole stack ("15m" for a stack of 3 means 15M in all, not each).
+function listItemStackCount() {
+    const c = _listItemSlot && _listItemSlot.slot ? parseInt(_listItemSlot.slot.count, 10) : 1;
+    return Number.isFinite(c) && c > 1 ? c : 1;
 }
 
 function openListItemModal(slot, slotIndex) {
@@ -1546,6 +1572,8 @@ function openListItemModal(slot, slotIndex) {
     $('li-item-name').value = name;
     $('li-price').value = '';
     $('li-duration').value = '24';
+    const n = listItemStackCount();
+    $('li-price-label').textContent = n > 1 ? 'BIN price for all ' + n + ' (total coins)' : 'BIN price (coins)';
     updateListPricePreview();
     $('list-item-modal').classList.remove('hidden');
     setTimeout(() => $('li-price').focus(), 50);
@@ -1568,13 +1596,14 @@ async function submitListItem() {
     if (price === null) { alert('Please enter a valid price, e.g. 80m, 1.5b, 250k or 80000000.'); return; }
     const itemName = $('li-item-name').value;
     const itemSlot = _listItemSlot.index;
+    const pricedCount = listItemStackCount();
     $('list-item-modal').classList.add('hidden');
     _listItemSlot = null;
     try {
         const r = await fetch('/api/list_item', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ item_name: itemName, item_slot: itemSlot, starting_bid: price, duration_hours: duration })
+            body: JSON.stringify({ item_name: itemName, item_slot: itemSlot, starting_bid: price, duration_hours: duration, priced_count: pricedCount })
         });
         if (!r.ok) {
             const txt = await r.text();
@@ -1998,15 +2027,36 @@ async function fetchProfit() {
         if (r.status === 401) return;
         const d = await r.json();
         const upStr = formatUptime(d.uptime_seconds);
-        const hours = d.uptime_seconds / 3600;
+        // Online time the totals cover; they can start later than the uptime.
+        const hours = (d.profit_seconds ?? d.uptime_seconds) / 3600;
 
         $('ah-profit-total').textContent = formatProfitLabel(d.ah_total);
         $('ah-uptime').textContent = upStr;
         $('ah-per-hour').textContent = hours > 0 ? formatProfitLabel(d.ah_total / hours) : '0';
 
+        const A = d.ah_ledger, H = d.ah_held;
+        if (A && H) {
+            $('ah-profit-total').title = A.sales + ' sales (' + A.wins + ' won, ' + A.losses + ' lost)'
+                + (A.unknown_cost_sales ? ', not counted: ' + A.unknown_cost_sales + ' with unknown buy price, '
+                    + formatProfitLabel(A.unknown_cost_proceeds) + ' received' : '');
+            $('ah-unrealised').textContent = formatProfitLabel(d.ah_unrealised);
+            $('ah-unrealised-box').title = H.items + ' items bought for ' + formatProfitLabel(H.cost)
+                + ', ' + formatProfitLabel(H.fees_paid) + ' listing fees paid'
+                + (H.unknown_cost_items ? '; ' + H.unknown_cost_items + ' more with unknown buy price' : '');
+        }
+        $('ah-per-hour').title = $('bz-per-hour').title = $('total-per-hour').title =
+            'Over the ' + formatUptime(Math.round(hours * 3600)) + ' online that the profit covers';
+
         $('bz-profit-total').textContent = formatProfitLabel(d.bz_total);
         $('bz-uptime').textContent = upStr;
         $('bz-per-hour').textContent = hours > 0 ? formatProfitLabel(d.bz_total / hours) : '0';
+        const L = d.bz_ledger;
+        if (L) {
+            const el = $('bz-sales');
+            el.textContent = L.wins + ' / ' + L.losses;
+            el.title = L.sales + ' sales this run (' + L.instasells + ' instasold, ' + L.unknown_cost_sales
+                + ' with unknown cost), holding ' + formatProfitLabel(Math.round(d.bz_held_cost || 0)) + ' at cost';
+        }
 
         const total = d.ah_total + d.bz_total;
         $('total-profit-total').textContent = formatProfitLabel(total);
@@ -2084,9 +2134,21 @@ const CONFIG_SCHEMA = [
 
     // ── Auction House ──
     {key:'auction_duration_hours', group:'ah', type:'number', label:'Listing duration (hours)', min:1, max:48,
-      help:'How long the bot lists its own auctions for. On COFL accounts this is also pushed to COFL (/cofl set listhours), so its listings use the same duration.'},
+      help:'How long the bot lists its own auctions for. On COFL accounts this is also pushed to COFL (/cofl set listhours), so its listings use the same duration. 48 h costs about 850 coins more per listing than 24 h but saves the 1–2.5% fee of re-listing items that would have expired.'},
     {key:'auction_listing_delay_ms', group:'ah', type:'number', label:'Delay between listings (ms)', min:500,
      help:'Too low and Hypixel kicks the bot for "Sending packets too fast!" during bulk listings.'},
+    {key:'new_item_lbin_relist', group:'ah', type:'bool', label:'List new items under lowest BIN',
+     help:'Items whose first sale was recent (see the next setting) are listed a few percent under the current lowest BIN instead of at Coflnet\'s median price, which runs ahead of what new items sell for. Never below the buy price plus fees; levelled pets and starred items keep Coflnet\'s price.'},
+    {key:'new_item_max_age_days', group:'ah', type:'number', label:'New item age (days)', min:1, max:365,
+     help:'An item counts as new for this many days after its first recorded sale.'},
+    {key:'new_item_lbin_undercut_percent', group:'ah', type:'float', label:'New item undercut (%)', min:0, max:50, step:0.5,
+     help:'How far under the lowest BIN new items are listed.'},
+    {key:'comparable_lbin_pricing', group:'ah', type:'bool', label:'Raise listings to the market',
+     help:'Before listing, look up the cheapest BIN of the same item (tag, rarity, stars, pet level) on Coflnet and list 1% under it when that is above Coflnet\'s price, at most 10% above Coflnet\'s price. Never lowers Coflnet\'s price; if the lookup fails, Coflnet\'s price is used.'},
+    {key:'sold_median_pricing', group:'ah', type:'bool', label:'Check listings against recent sales',
+     help:'Before listing, look up what the same item (tag, rarity, stars, pet level, skin) sold for in the last 72 hours on Coflnet and list 2% under the median when that is at least 7% above Coflnet\'s price, at most 20% above it. Dyes that Coflnet prices more than 10% over the median are listed 2% under it, never below the 5% loss floor. Needs 4 sales; items from 100M up and failed lookups keep the price they had.'},
+    {key:'ah_slot_swap_flip_profit', group:'ah', type:'number', label:'Swap stale listings for flips worth (coins)', min:0,
+     help:'When the AH is full and a fresh flip with at least this estimated profit waits in the inventory, cancel the worst listing (relisted twice, at the 5% loss floor, or runes/accessories/armor unsold 12 h) and list the flip. The cancelled item goes back to the inventory and is listed again later. At most one swap per 5 minutes, never in the AH flip window. 0 = off.'},
     {key:'only_claim_own_auctions', group:'ah', type:'bool', label:'Only claim my own auctions',
      help:'For co-op profiles. Manage Auctions also shows what your co-op members listed, and Claim All pays their sales into this bot\'s purse. With this on the bot never presses Claim All and only claims auctions it can prove it listed (its own history, plus this account\'s auctions from the Hypixel/Coflnet API). Anything it cannot attribute is left alone.'},
 
@@ -2103,10 +2165,44 @@ const CONFIG_SCHEMA = [
     // ── Bazaar ──
     {key:'bazaar_order_check_interval_seconds', group:'bazaar', type:'number', label:'Order check interval (seconds)', min:10,
      help:'How often to look at open bazaar orders.'},
-    {key:'bazaar_order_cancel_minutes_per_million', group:'bazaar', type:'number', label:'Cancel after (minutes per million)', min:1,
-     help:'How long an order may sit unfilled per million coins of value before it is cancelled.'},
-    {key:'bazaar_tax_rate', group:'bazaar', type:'float', label:'Sell tax rate (%)', min:0, max:5, step:0.05,
-     help:'Hypixel charges 1.25%. The maxed Bazaar Flipper perk from the Community Shop lowers it to 1.0.'},
+    {key:'bazaar_order_cancel_minutes_per_million', group:'bazaar', type:'number', label:'Age cancels on (legacy, 0 = off)', min:0,
+     help:'0 turns every age-based cancel and relist off. Any other value turns them on; the timing comes from the two settings below.'},
+    {key:'bazaar_buy_order_max_minutes', group:'bazaar', type:'number', label:'Cancel unfilled buy orders after (minutes)', min:0,
+     help:'Buy orders are not cancelled for being outbid. A partly filled order is collected and the rest stays open until this age. At least 5; 0 = never.'},
+    {key:'bazaar_sell_relist_minutes', group:'bazaar', type:'number', label:'Relist sell offers after (minutes)', min:0,
+     help:'A sell offer is put back lower only once this old and the market moved (someone offers lower, or Coflnet recommends at least 0.5% less). Never under break-even after tax for the first 2 h (then at most 5% under cost), never above the best offer, at most 3 relists per lot. 0 = only the 2 h stale rule.'},
+    {key:'bazaar_tax_rate', group:'bazaar', type:'float', label:'Sell tax rate (%)', min:0, max:5, step:0.005,
+     help:'Hypixel charges 1.25%; each Bazaar Flipper level from the Community Shop takes 0.125% off (1.125 with one level). Used for the break-even sell floor.'},
+    {key:'startup_bazaar_cleanup', group:'bazaar', type:'bool', label:'Login bazaar cleanup',
+     help:'After each login: collect filled orders, cancel undercut/outbid ones, re-offer bazaar items at the top price, instasell the rest, before AH flips start (3 min cap).'},
+    {key:'startup_cleanup_huge_flip_profit', group:'bazaar', type:'number', label:'Huge flip profit during cleanup', min:0,
+     help:'AH flips with at least this expected profit are still bought during the login cleanup.'},
+    {key:'bazaar_buy_min_margin_percent', group:'bazaar', type:'float', label:'Buy: min net margin (%)', min:0, max:50, step:0.5,
+     help:'Lowest offer − 0.1, after tax, over the buy price. Thinner buys are skipped.'},
+    {key:'bazaar_buy_max_margin_percent', group:'bazaar', type:'float', label:'Buy: max net margin (%)', min:1, max:500, step:1,
+     help:'Wider spreads look manipulated and are skipped.'},
+    {key:'bazaar_buy_min_turnover_per_hour', group:'bazaar', type:'number', label:'Buy: min turnover (coins/h)', min:0,
+     help:'Coins per hour the slower side of the item\'s book trades.'},
+    {key:'bazaar_buy_max_spike_percent', group:'bazaar', type:'float', label:'Buy: max % above 24 h median', min:0, max:100, step:1,
+     help:'Skip items whose price spiked above their 24 h median.'},
+    {key:'bazaar_buy_volume_share_percent', group:'bazaar', type:'float', label:'Buy: order size (% of hourly volume)', min:0, max:50, step:0.5,
+     help:'Buy orders are sized to this share of the item\'s hourly instasell volume (at least Coflnet\'s amount).'},
+    {key:'bazaar_buy_max_order_value', group:'bazaar', type:'number', label:'Buy: max order value (coins)', min:0,
+     help:'Upper limit for one buy order.'},
+    {key:'bazaar_buy_skip_items', group:'bazaar', type:'list', label:'Buy: never buy these', wide:true,
+     help:'Product ids (REFINED_TUNGSTEN) or item names. Attribute shards and essences are always skipped.'},
+    {key:'bazaar_sell_at_market_items', group:'bazaar', type:'list', label:'Sell: at market price, any loss', wide:true,
+     help:'Product ids or item names sold at the market price even far under what they cost (no 5% loss limit). Applies after a restart.'},
+    {key:'bazaar_never_sell_items', group:'bazaar', type:'list', label:'Sell: never offer these', wide:true,
+     help:'Product ids or item names the bot never puts on the bazaar. They stay in the inventory. Applies after a restart.'},
+    {key:'bazaar_min_order_profit', group:'bazaar', type:'number', label:'Buy: min expected profit per order (coins)', min:0,
+     help:'Order value times the lower of the net margin now and its 24 h median. Smaller orders are skipped, they use an order slot for little. 0 = off.'},
+    {key:'bazaar_own_picks', group:'bazaar', type:'text', label:'Own bazaar picks (off / log)', ph:'log',
+     help:'log: write to the log what the bot would buy on its own next to Coflnet, and how it would have gone. No orders are placed. "on" is refused for now.'},
+    {key:'bazaar_max_inventory_stacks', group:'bazaar', type:'number', label:'Max bazaar stacks in inventory', min:0, step:1,
+     help:'At this many inventory slots of bazaar items the bot stops placing buy orders and puts the stacks up for sale after 2 minutes instead of 10. 0 = no cap.'},
+    {key:'bazaar_instasell_leftovers', group:'bazaar', type:'bool', label:'Instasell bazaar leftovers',
+     help:'Use "Sell Inventory Now" for bazaar items without a sell offer (login cleanup, and more bazaar stacks in the inventory than the max). It sells EVERY bazaar-sellable item, shards and books included. Off by default.'},
 
     // ── Coflnet ──
     {key:'websocket_url', group:'cofl', type:'text', label:'Coflnet websocket URL', wide:true,
@@ -2116,8 +2212,8 @@ const CONFIG_SCHEMA = [
      ph:'us-sky.coflnet.com/modsocket',
      help:'Regional modsockets connected in parallel. Flips are deduped by UUID, so whichever socket delivers one first wins. One per line.'},
     {key:'use_cofl_chat', group:'cofl', type:'bool', label:'Use COFL chat'},
-    {key:'auto_cookie', group:'cofl', type:'number', label:'Auto cookie threshold', min:0,
-     help:'Buy a booster cookie when the purse is above this many coins. 0 disables.'},
+    {key:'auto_cookie', group:'cofl', type:'number', label:'Buy a booster cookie below (hours left)', min:0, max:240,
+     help:'Hours, not coins. At login the bot buys a booster cookie when less than this much cookie time is left, e.g. 48. 0 disables.'},
 
     // ── Private finder ──
     {key:'finder_ws_url', group:'finder', type:'text', label:'Finder websocket URL', wide:true,
@@ -2158,14 +2254,17 @@ const CONFIG_SCHEMA = [
      help:'Randomises how long the account stays ONLINE and OFFLINE, and caps the online time per day, so the join/leave history looks like a person instead of a 24/7 macro. Overrides the Rest Break ranges above while on.'},
     {key:'stealth_min_session_minutes', group:'stealth', type:'number', label:'Min online span (minutes)', min:1},
     {key:'stealth_max_session_minutes', group:'stealth', type:'number', label:'Max online span (minutes)', min:1},
-    {key:'stealth_min_break_minutes', group:'stealth', type:'number', label:'Min offline gap (minutes)', min:1},
+    {key:'stealth_min_break_minutes', group:'stealth', type:'number', label:'Min offline gap (minutes)', min:1,
+     help:'On a tight day the gaps vary around this value by up to 30%, so they are not all exactly this long.'},
     {key:'stealth_max_break_minutes', group:'stealth', type:'number', label:'Max offline gap (minutes)', min:1},
     {key:'stealth_daily_online_minutes', group:'stealth', type:'number', label:'Daily online budget (minutes)', min:0,
-     help:'0 = no cap. Once the budget is used the bot logs off for a night sized against what it played; the real allowance is redrawn every day, ±25%.'},
+     help:'0 = no cap. Once the budget is used the bot logs off until its fixed nightly window ends; the real allowance is redrawn every day, ±9% (660 = 10–12 h).'},
 
     // ── Web panel ──
     {key:'web_gui_port', group:'panel', type:'number', label:'Panel port', min:1, max:65535,
      help:'Takes effect after a restart.'},
+    {key:'web_gui_bind', group:'panel', type:'text', label:'Panel listen address', ph:'0.0.0.0',
+     help:'0.0.0.0 = reachable from other machines (needed to open the panel on a VPS by its IP). 127.0.0.1 = this machine only; reach a VPS with an SSH tunnel instead. Takes effect after a restart.'},
     {key:'web_gui_password', group:'panel', type:'text', label:'Panel password', secret:true, writeOnly:true,
      ph:'unchanged — type here only to set a new one',
      help:'Leave empty to keep the current password. The bot prints it to its console on every start. Generated randomly on first run; it cannot be emptied, because this panel controls the bot.'},
@@ -2571,7 +2670,7 @@ function showConfigStatus(msg, isError) {
     el.textContent = msg;
     el.style.display = 'block';
     el.className = 'cfg-status ' + (isError ? 'err' : 'ok');
-    if (!isError) setTimeout(() => { el.style.display = 'none'; }, 4000);
+    if (!isError) setTimeout(() => { el.style.display = 'none'; }, 8000);
 }
 
 function hideConfigStatus() {

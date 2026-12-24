@@ -69,10 +69,11 @@ pub struct WebSharedState {
     /// Cached Minecraft UUID for the current account (dashes format).
     /// Resolved lazily from the Mojang API on first `/api/auctions` request.
     pub player_uuid: Arc<tokio::sync::RwLock<Option<String>>>,
-    /// Timestamp when the bot process started (for uptime tracking).
-    pub started_at: std::time::Instant,
+    /// When this run went online (for uptime tracking). Unset while it waits out
+    /// a rest break: the panel is already up then, but the time is not online.
+    pub started_at: Arc<std::sync::OnceLock<std::time::Instant>>,
     /// Accumulated running time from previous sessions (seconds).
-    /// Added to `started_at.elapsed()` to get total uptime across restarts.
+    /// Added to the time since `started_at` to get total uptime across restarts.
     pub previous_session_secs: u64,
     /// Hypixel API key for fetching active auctions (optional).
     pub hypixel_api_key: Option<String>,
@@ -119,6 +120,8 @@ struct StatusResponse {
     flips_dropped: u64,
     /// Human-readable reason the most recent flip was dropped, if any.
     flip_drop_reason: Option<String>,
+    /// Recent flip-received → `/viewauction`-sent times (None before a buy).
+    reaction: Option<crate::state::reaction_timing::ReactionSummary>,
 }
 
 #[derive(Deserialize)]
@@ -159,6 +162,11 @@ struct ListItemPayload {
     /// Auction duration in hours (1–168).
     #[serde(default = "default_auction_duration")]
     duration_hours: u64,
+    /// How many items `starting_bid` is the price for. The panel sends the
+    /// slot's stack size with a total price; older clients send nothing and
+    /// price one item (the bot then lists the stack at that price × count).
+    #[serde(default)]
+    priced_count: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -175,9 +183,29 @@ struct LoginResponse {
 struct ProfitResponse {
     ah_points: Vec<(u64, i64)>,
     bz_points: Vec<(u64, i64)>,
+    /// Session AH profit, realised: collected coins (after the claim tax) minus
+    /// buy price and every listing fee.
     ah_total: i64,
+    /// Session bazaar profit: the bazaar ledger's realised profit per sale
+    /// (Hypixel's claim / instasell lines against the FIFO buy cost).
     bz_total: i64,
     uptime_seconds: u64,
+    /// Online seconds `ah_total` and `bz_total` cover. Less than
+    /// `uptime_seconds` when they started later; the rates use this.
+    profit_seconds: u64,
+    ah_per_hour: f64,
+    bz_per_hour: f64,
+    per_hour: f64,
+    /// Expected profit of AH items not sold yet. Not in `ah_total`.
+    ah_unrealised: i64,
+    /// Those items: count, cost, listing fees already paid.
+    ah_held: crate::ah_ledger::HeldSummary,
+    /// AH sales of this session, unknown-cost ones counted apart.
+    ah_ledger: crate::ah_ledger::SessionStats,
+    /// Bazaar ledger counts since the bot process started.
+    bz_ledger: crate::bazaar_ledger::SessionStats,
+    /// Cost of the bazaar goods the ledger says are held (inventory + offers).
+    bz_held_cost: f64,
 }
 
 /// Default auction duration used when the client doesn't provide one.
@@ -194,6 +222,8 @@ struct PublicProfitResponse {
     total: i64,
     per_hour: f64,
     uptime_seconds: u64,
+    /// Online seconds the totals cover (see `ProfitResponse`).
+    profit_seconds: u64,
     ah_points: Vec<(u64, i64)>,
     bz_points: Vec<(u64, i64)>,
 }
@@ -224,6 +254,11 @@ struct AuctionEntry {
 }
 
 impl WebSharedState {
+    /// Online seconds of this session, earlier runs included, breaks not.
+    fn uptime_secs(&self) -> u64 {
+        self.previous_session_secs + self.started_at.get().map_or(0, |t| t.elapsed().as_secs())
+    }
+
     /// The panel password as it is RIGHT NOW, not as it was at startup.
     pub fn panel_password(&self) -> Option<String> {
         self.web_gui_password.read().ok().and_then(|p| p.clone())
@@ -750,7 +785,7 @@ async fn send_https_redirect(stream: &mut tokio::net::TcpStream) {
     let _ = stream.flush().await;
 }
 
-pub async fn start_web_server(state: WebSharedState, port: u16) {
+pub async fn start_web_server(state: WebSharedState, bind: &str, port: u16) {
     let use_tls = !plain_http_requested();
     WEB_TLS_ACTIVE.store(use_tls, Ordering::Relaxed);
 
@@ -817,7 +852,12 @@ pub async fn start_web_server(state: WebSharedState, port: u16) {
         ))
         .with_state(state);
 
-    let addr = format!("0.0.0.0:{}", port);
+    // Bracket bare IPv6 addresses so "::1" becomes "[::1]:port".
+    let addr = if bind.contains(':') && !bind.starts_with('[') {
+        format!("[{}]:{}", bind, port)
+    } else {
+        format!("{}:{}", bind, port)
+    };
     let scheme = if use_tls { "https" } else { "http" };
     if has_password {
         info!(
@@ -911,13 +951,8 @@ fn format_og_uptime(secs: u64) -> String {
 async fn index_page(State(s): State<WebSharedState>) -> Html<String> {
     let (ah_total, bz_total) = s.profit_tracker.totals();
     let total = ah_total + bz_total;
-    let uptime = s.previous_session_secs + s.started_at.elapsed().as_secs();
-    let hours = uptime as f64 / 3600.0;
-    let per_hour = if hours > 0.0 {
-        total as f64 / hours
-    } else {
-        0.0
-    };
+    let uptime = s.uptime_secs();
+    let per_hour = crate::profit::per_hour(total, s.profit_tracker.profit_seconds(uptime));
 
     let og_title = "Frikadellen BAF — Control Panel";
     let og_description = format!(
@@ -1046,7 +1081,7 @@ async fn get_status(State(s): State<WebSharedState>) -> Json<StatusResponse> {
         current_account_index: s.current_account_index,
         accounts,
         purse: s.bot_client.get_purse(),
-        uptime_seconds: s.previous_session_secs + s.started_at.elapsed().as_secs(),
+        uptime_seconds: s.uptime_secs(),
         bazaar_at_limit: s.bot_client.is_bazaar_at_limit(),
         auction_at_limit: s.bot_client.is_auction_at_limit(),
         inventory_full: s.bot_client.is_inventory_full(),
@@ -1056,6 +1091,7 @@ async fn get_status(State(s): State<WebSharedState>) -> Json<StatusResponse> {
             .flip_diag
             .last_drop()
             .map(|(r, secs_ago)| format!("{} ({}) — {}s ago", r.as_str(), r.hint(), secs_ago)),
+        reaction: crate::state::reaction_timing::summary(),
     })
 }
 
@@ -1411,7 +1447,11 @@ async fn switch_account(
         next_name
     );
 
-    if let Err(e) = std::fs::write(&s.account_index_path, payload.index.to_string()) {
+    if let Err(e) = crate::utils::write_atomic(
+        &s.account_index_path,
+        payload.index.to_string().as_bytes(),
+        false,
+    ) {
         warn!("[WebGUI] Failed to write account index: {}", e);
     }
 
@@ -1457,6 +1497,9 @@ async fn cancel_auction(
         payload.item_name, payload.starting_bid
     );
 
+    // Coflnet must not list the returned item before the panel does.
+    crate::listing_guard::note_panel_cancel(&payload.item_name);
+
     let msg = format!("[BAF Web] Cancelling auction: {}...", payload.item_name);
     print_mc_chat(&msg);
     let _ = s.chat_tx.send(msg);
@@ -1493,6 +1536,32 @@ async fn list_item(
         payload.item_name, payload.item_slot, payload.starting_bid, duration
     );
 
+    // Pin the request to the item now in that slot: its uuid and full name
+    // still find it if it moves before the listing. Not that item any more:
+    // the lister looks for the exact name and lists nothing if there is none.
+    let held = s
+        .bot_client
+        .get_cached_inventory_json()
+        .map(|inv| crate::listing_guard::held_items(&inv))
+        .unwrap_or_default();
+    let (item_name, item_id) =
+        match crate::listing_guard::panel_item(&held, &payload.item_name, payload.item_slot) {
+            Some(item) => (
+                crate::utils::remove_minecraft_colors(
+                    item.name.as_deref().unwrap_or(&payload.item_name),
+                ),
+                item.uuid.clone(),
+            ),
+            None => {
+                warn!(
+                    "[WebGUI] Slot {} doesn't hold '{}' — listing it by name only",
+                    payload.item_slot, payload.item_name
+                );
+                (payload.item_name.clone(), None)
+            }
+        };
+    crate::listing_guard::note_panel_listing(&item_name, item_id.as_deref());
+
     let msg = format!(
         "[BAF Web] Listing '{}' on AH for {} coins...",
         payload.item_name, payload.starting_bid
@@ -1502,13 +1571,13 @@ async fn list_item(
 
     s.command_queue.enqueue(
         CommandType::SellToAuction {
-            item_name: payload.item_name,
+            item_name,
             starting_bid: payload.starting_bid,
             duration_hours: duration,
             item_slot: Some(payload.item_slot),
-            item_id: None,
-            // manual price is for ONE item
-            priced_count: 1,
+            item_id,
+            // Total for the whole stack when the panel says so, else ONE item.
+            priced_count: payload.priced_count.unwrap_or(1).max(1),
         },
         CommandPriority::Critical,
         false,
@@ -1657,7 +1726,7 @@ async fn kill_session(State(s): State<WebSharedState>) -> impl IntoResponse {
         .cloned()
         .unwrap_or_else(|| "unknown".to_string());
     let purse = s.bot_client.get_purse();
-    let uptime_secs = s.previous_session_secs + s.started_at.elapsed().as_secs();
+    let uptime_secs = s.uptime_secs();
 
     // Spawn so the HTTP response is sent before exit
     tokio::spawn(async move {
@@ -1672,7 +1741,7 @@ async fn kill_session(State(s): State<WebSharedState>) -> impl IntoResponse {
             )
             .await;
         }
-        std::process::exit(0);
+        crate::logging::exit_process(0);
     });
     (StatusCode::OK, "Killing session — process will terminate")
 }
@@ -2221,6 +2290,7 @@ async fn save_config(
         let mut config: crate::config::Config =
             toml::from_str(&toml_str).map_err(|e| format!("Invalid config TOML: {}", e))?;
         reject_empty_panel_password(&config)?;
+        let _guard = loader.exclusive();
         // Preserve server-managed COFL session tokens: get_config strips them
         // before sending to the client, so the incoming TOML never contains
         // them. Restore them from the current on-disk config so saving from the
@@ -2347,6 +2417,34 @@ fn merge_config_patch(
     serde_json::from_value(doc).map_err(|e| format!("Invalid config value: {e}"))
 }
 
+/// Settings the running bot picks up as soon as they are saved. All others are
+/// read once at startup.
+const LIVE_SETTINGS: [&str; 5] = [
+    "enable_ah_flips",
+    "enable_bazaar_flips",
+    "only_claim_own_auctions",
+    "web_gui_password",
+    "auction_duration_hours",
+];
+
+/// The panel's answer to a save: says so when a restart is still needed.
+fn saved_message(changed: &[String]) -> String {
+    let waiting: Vec<&str> = changed
+        .iter()
+        .map(String::as_str)
+        .filter(|key| !LIVE_SETTINGS.contains(key))
+        .collect();
+    if waiting.is_empty() {
+        format!("Saved {} setting(s)", changed.len())
+    } else {
+        format!(
+            "Saved {} setting(s). Takes effect after the next break or restart: {}",
+            changed.len(),
+            waiting.join(", ")
+        )
+    }
+}
+
 async fn save_config_json(
     State(s): State<WebSharedState>,
     Json(patch): Json<serde_json::Map<String, serde_json::Value>>,
@@ -2359,6 +2457,7 @@ async fn save_config_json(
     let enable_bz = s.enable_bazaar_flips.clone();
     let changed: Vec<String> = patch.keys().cloned().collect();
     match tokio::task::spawn_blocking(move || -> Result<(Option<String>, bool, u64), String> {
+        let _guard = loader.exclusive();
         let existing = loader
             .load()
             .map_err(|e| format!("Failed to load config: {e}"))?;
@@ -2402,11 +2501,7 @@ async fn save_config_json(
                     }
                 });
             }
-            (
-                StatusCode::OK,
-                format!("Saved {} setting(s)", changed.len()),
-            )
-                .into_response()
+            (StatusCode::OK, saved_message(&changed)).into_response()
         }
         Ok(Err(msg)) => {
             warn!("[WebGUI] Config patch rejected: {}", msg);
@@ -2550,12 +2645,24 @@ async fn download_latest_log() -> impl IntoResponse {
 
 async fn get_profit(State(s): State<WebSharedState>) -> Json<ProfitResponse> {
     let (ah_total, bz_total) = s.profit_tracker.totals();
+    let uptime_seconds = s.uptime_secs();
+    let profit_seconds = s.profit_tracker.profit_seconds(uptime_seconds);
+    let ah_held = crate::ah_ledger::held_summary();
     Json(ProfitResponse {
         ah_points: s.profit_tracker.ah_points(),
         bz_points: s.profit_tracker.bz_points(),
         ah_total,
         bz_total,
-        uptime_seconds: s.previous_session_secs + s.started_at.elapsed().as_secs(),
+        uptime_seconds,
+        profit_seconds,
+        ah_per_hour: crate::profit::per_hour(ah_total, profit_seconds),
+        bz_per_hour: crate::profit::per_hour(bz_total, profit_seconds),
+        per_hour: crate::profit::per_hour(ah_total + bz_total, profit_seconds),
+        ah_unrealised: ah_held.expected_profit,
+        ah_held,
+        ah_ledger: crate::ah_ledger::session_stats(),
+        bz_ledger: crate::bazaar_ledger::session_stats(),
+        bz_held_cost: crate::bazaar_ledger::held_cost(),
     })
 }
 
@@ -2565,19 +2672,15 @@ async fn get_profit(State(s): State<WebSharedState>) -> Json<ProfitResponse> {
 async fn get_profit_public(State(s): State<WebSharedState>) -> Json<PublicProfitResponse> {
     let (ah_total, bz_total) = s.profit_tracker.totals();
     let total = ah_total + bz_total;
-    let uptime = s.previous_session_secs + s.started_at.elapsed().as_secs();
-    let hours = uptime as f64 / 3600.0;
-    let per_hour = if hours > 0.0 {
-        total as f64 / hours
-    } else {
-        0.0
-    };
+    let uptime = s.uptime_secs();
+    let per_hour = crate::profit::per_hour(total, s.profit_tracker.profit_seconds(uptime));
     Json(PublicProfitResponse {
         ah_total,
         bz_total,
         total,
         per_hour,
         uptime_seconds: uptime,
+        profit_seconds: s.profit_tracker.profit_seconds(uptime),
         ah_points: s.profit_tracker.ah_points(),
         bz_points: s.profit_tracker.bz_points(),
     })
@@ -2588,13 +2691,8 @@ async fn get_profit_public(State(s): State<WebSharedState>) -> Json<PublicProfit
 async fn get_og_image(State(s): State<WebSharedState>) -> impl IntoResponse {
     let (ah_total, bz_total) = s.profit_tracker.totals();
     let total = ah_total + bz_total;
-    let uptime = s.previous_session_secs + s.started_at.elapsed().as_secs();
-    let hours = uptime as f64 / 3600.0;
-    let per_hour = if hours > 0.0 {
-        total as f64 / hours
-    } else {
-        0.0
-    };
+    let uptime = s.uptime_secs();
+    let per_hour = crate::profit::per_hour(total, s.profit_tracker.profit_seconds(uptime));
 
     let ah_pts = s.profit_tracker.ah_points();
     let bz_pts = s.profit_tracker.bz_points();
@@ -2668,6 +2766,23 @@ mod tests {
         // No stamp: keep the snapshot value (null stays unknown).
         assert_eq!(secs_left_now(None, Some(42), now), Some(42));
         assert_eq!(secs_left_now(None, None, now), None);
+    }
+
+    #[test]
+    fn a_save_names_the_settings_that_need_a_restart() {
+        let keys = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            saved_message(&keys(&["enable_ah_flips"])),
+            "Saved 1 setting(s)"
+        );
+        let msg = saved_message(&keys(&["enable_ah_flips", "auto_cookie"]));
+        assert!(msg.starts_with("Saved 2 setting(s)."), "{msg}");
+        assert!(msg.ends_with("restart: auto_cookie"), "{msg}");
+        // Every live setting must be a real one.
+        let doc = config_to_json(&crate::config::Config::default()).unwrap();
+        for key in LIVE_SETTINGS {
+            assert!(doc.get(key).is_some(), "{key}");
+        }
     }
 
     #[test]

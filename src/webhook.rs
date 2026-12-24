@@ -658,14 +658,46 @@ struct BazaarDigest {
     sell_placed: u32,
     collected: u32,
     cancelled: u32,
+    /// Instasells ("Sold Nx ITEM for C coins!") and their coins.
+    instasold: u32,
+    instasold_coins: u64,
     net_profit: i64,
     has_profit: bool,
     latest_purse: Option<u64>,
 }
 
+/// What the orders window showed at the last check (about once a minute),
+/// reported with each digest. Not reset between digests.
+#[derive(Default, Clone, Copy)]
+struct BazaarStatus {
+    open_buys: usize,
+    open_sells: usize,
+    unclaimed: usize,
+    checked_at: Option<u64>,
+}
+
+static BAZAAR_STATUS: Lazy<std::sync::Mutex<BazaarStatus>> =
+    Lazy::new(|| std::sync::Mutex::new(BazaarStatus::default()));
+
+/// Record the latest read of the in-game orders window for the digest.
+pub fn digest_order_status(open_buys: usize, open_sells: usize, unclaimed: usize) {
+    if let Ok(mut st) = BAZAAR_STATUS.lock() {
+        *st = BazaarStatus {
+            open_buys,
+            open_sells,
+            unclaimed,
+            checked_at: Some(now_unix()),
+        };
+    }
+}
+
 impl BazaarDigest {
     fn is_empty(&self) -> bool {
-        self.placed == 0 && self.collected == 0 && self.cancelled == 0
+        self.placed == 0
+            && self.collected == 0
+            && self.cancelled == 0
+            && self.instasold == 0
+            && !self.has_profit
     }
 }
 
@@ -691,6 +723,32 @@ pub fn digest_order_placed(is_buy_order: bool, purse: Option<u64>) {
 pub fn digest_order_collected(profit: Option<i64>, purse: Option<u64>) {
     if let Ok(mut d) = BAZAAR_DIGEST.lock() {
         d.collected += 1;
+        if let Some(p) = profit {
+            d.net_profit += p;
+            d.has_profit = true;
+        }
+        if purse.is_some() {
+            d.latest_purse = purse;
+        }
+    }
+}
+
+/// Add a realised bazaar profit to the next digest's net profit without
+/// counting an order: the bazaar ledger books a sale when Hypixel's claim line
+/// arrives, before the collect event counts the order.
+pub fn digest_bazaar_profit(profit: i64) {
+    if let Ok(mut d) = BAZAAR_DIGEST.lock() {
+        d.net_profit += profit;
+        d.has_profit = true;
+    }
+}
+
+/// Record an instasell for the next digest (with its realised profit, if the
+/// ledger knew the cost).
+pub fn digest_instasell(coins: u64, profit: Option<i64>, purse: Option<u64>) {
+    if let Ok(mut d) = BAZAAR_DIGEST.lock() {
+        d.instasold += 1;
+        d.instasold_coins += coins;
         if let Some(p) = profit {
             d.net_profit += p;
             d.has_profit = true;
@@ -749,6 +807,24 @@ async fn post_bazaar_digest(
         serde_json::json!({"name": "✅ Collected", "value": format!("```fix\n{}\n```", d.collected), "inline": true}),
         serde_json::json!({"name": "🚫 Cancelled", "value": format!("```fix\n{}\n```", d.cancelled), "inline": true}),
     ];
+    if d.instasold > 0 {
+        fields.push(serde_json::json!({
+            "name": "⚡ Instasold",
+            "value": format!("```fix\n{}  ({} coins)\n```", d.instasold, format_number(d.instasold_coins as f64)),
+            "inline": false
+        }));
+    }
+    let status = BAZAAR_STATUS.lock().map(|st| *st).unwrap_or_default();
+    if let Some(at) = status.checked_at {
+        fields.push(serde_json::json!({
+            "name": "📋 Orders now",
+            "value": format!(
+                "```fix\nBUY {} / SELL {} / waiting to claim {}\n```checked <t:{}:R>",
+                status.open_buys, status.open_sells, status.unclaimed, at
+            ),
+            "inline": false
+        }));
+    }
     if d.has_profit {
         let sign = if net >= 0 { "+" } else { "-" };
         fields.push(serde_json::json!({
@@ -760,7 +836,7 @@ async fn post_bazaar_digest(
     let payload = serde_json::json!({
         "embeds": [{
             "title": "📦 Bazaar Activity",
-            "description": format!("Summary of the last {}s • <t:{}:R>", window_secs, now_unix()),
+            "description": format!("Summary of the last {} min • <t:{}:R>", window_secs / 60, now_unix()),
             "color": color,
             "fields": fields,
             "footer": {
@@ -1907,7 +1983,8 @@ fn claim_ban_notification(ingame_name: &str, identity: &str) -> bool {
         key,
         serde_json::json!({ "identity": identity, "at": now_unix() }),
     );
-    if let Err(e) = std::fs::write(&path, serde_json::Value::Object(ledger).to_string()) {
+    let json = serde_json::Value::Object(ledger).to_string();
+    if let Err(e) = crate::utils::write_atomic(&path, json.as_bytes(), false) {
         // Losing the ledger means a duplicate notification later, which is far
         // better than swallowing the one notification that matters.
         warn!("[BanNotify] Failed to write ban-notify ledger: {}", e);
@@ -1944,52 +2021,57 @@ pub fn should_notify_ban(ingame_name: &str, reason: &str) -> bool {
 /// Send a periodic profit summary embed.
 /// Always uses the real IGN — this goes to the user's personal webhook.
 ///
-/// `ah_profit`/`bz_profit` are THEORETICAL: AH is accrued at purchase time
-/// (target − price − fee) and never revised, so it answers "what did the flips I
-/// bought promise". `realized_ah` is Coflnet's `/cofl profit` figure: coins that
-/// actually landed from sales, as `(coins, unix_secs_when_refreshed)`. Both are
-/// shown because they answer different questions and diverge whenever stock sits
-/// unsold. `None` means Coflnet has not answered yet this session (or the bot is
-/// finder-primary and there is no Coflnet to ask), and the field is omitted.
+/// `ah_profit`/`bz_profit` are realised: collected coins minus buy price and
+/// fees (`ah_ledger`, `bazaar_ledger`). What the unsold AH items should bring is
+/// its own field, outside the total. `realized_ah` is Coflnet's `/cofl profit`
+/// figure as `(coins, unix_secs_when_refreshed)`, a cross-check over Coflnet's
+/// own time window. `None` means Coflnet has not answered yet this session (or
+/// the bot is finder-primary and there is no Coflnet to ask), and the field is
+/// omitted.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_profit_summary(
     ingame_name: &str,
     ah_profit: i64,
     bz_profit: i64,
     realized_ah: Option<(i64, u64)>,
     uptime_secs: u64,
+    // Online seconds the two totals cover (`ProfitTracker::profit_seconds`).
+    profit_secs: u64,
     webhook_url: &str,
 ) {
     let total = ah_profit + bz_profit;
-    let hours = uptime_secs as f64 / 3600.0;
-    let per_hour = if hours > 0.0 {
-        total as f64 / hours
-    } else {
-        0.0
-    };
+    let per_hour = crate::profit::per_hour(total, profit_secs);
+    let sales = crate::ah_ledger::session_stats();
+    let held = crate::ah_ledger::held_summary();
 
     let mut fields = vec![
-        serde_json::json!({"name": "🏛️ Auction House Profit", "value": format!("```{}```", format_number(ah_profit as f64)), "inline": true}),
+        serde_json::json!({"name": "🏛️ AH Profit (sold items, after fees)", "value": format!("```{}```", format_number(ah_profit as f64)), "inline": true}),
         serde_json::json!({"name": "📦 Bazaar Profit", "value": format!("```{}```", format_number(bz_profit as f64)), "inline": true}),
         serde_json::json!({"name": "💰 Total Profit", "value": format!("```{}```", format_number(total as f64)), "inline": false}),
         serde_json::json!({"name": "⏱️ Profit per Hour", "value": format!("```{}```", format_number(per_hour)), "inline": true}),
     ];
+    if held.items > 0 {
+        fields.push(serde_json::json!({
+            "name": format!("📦 Expected from {} unsold AH items (not in total)", held.items),
+            "value": format!(
+                "```{} on {} cost```",
+                format_number(held.expected_profit as f64),
+                format_number(held.cost as f64)
+            ),
+            "inline": false
+        }));
+    }
+    if sales.unknown_cost_sales > 0 {
+        fields.push(serde_json::json!({
+            "name": format!("❔ {} AH sales with unknown buy price (not in total)", sales.unknown_cost_sales),
+            "value": format!("```{} received```", format_number(sales.unknown_cost_proceeds as f64)),
+            "inline": false
+        }));
+    }
     if let Some((realized, at)) = realized_ah {
-        // Realized total lands next to the theoretical one, plus the gap between
-        // them: a large negative gap means bought stock has not sold yet.
-        let unrealized = ah_profit - realized;
         fields.push(serde_json::json!({
-            "name": "✅ Realized Profit (sold)",
-            "value": format!("```{}```", format_number(realized as f64)),
-            "inline": true
-        }));
-        fields.push(serde_json::json!({
-            "name": "📉 Still Unrealized",
-            "value": format!("```{}```", format_number(unrealized as f64)),
-            "inline": true
-        }));
-        fields.push(serde_json::json!({
-            "name": "🕒 Realized Updated",
-            "value": format!("<t:{}:R>", at),
+            "name": "🔎 Coflnet's AH figure",
+            "value": format!("{} (<t:{}:R>)", format_number(realized as f64), at),
             "inline": true
         }));
     }
