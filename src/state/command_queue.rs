@@ -24,6 +24,17 @@ pub struct CommandQueue {
     notify: Arc<Notify>,
 }
 
+/// Expected profit of a queued buy, `target·0.965 − starting bid` (0 for
+/// anything else).
+fn buy_expected_profit(command_type: &CommandType) -> i64 {
+    match command_type {
+        CommandType::PurchaseAuction { flip } => {
+            (flip.target as f64 * 0.965) as i64 - flip.starting_bid as i64
+        }
+        _ => 0,
+    }
+}
+
 impl CommandQueue {
     pub fn new() -> Self {
         Self {
@@ -79,17 +90,39 @@ impl CommandQueue {
 
         let mut queue = self.queue.write();
 
-        // Find insertion point based on priority
-        let pos = queue
-            .iter()
-            .position(|c| c.priority > priority)
-            .unwrap_or(queue.len());
+        // Find insertion point based on priority. AH buys go ahead of every
+        // other queued command, Critical ones included (manual panel actions,
+        // listings, claims): a snipe is only worth anything in the first few
+        // hundred ms, while those can run a moment later. Buys stay in arrival
+        // order among themselves.
+        // Among queued buys the most profitable goes first (expected profit
+        // target·0.965 − price); equal profits keep arrival order. In a burst
+        // the first flip received was tried first even when a later one was
+        // worth far more.
+        let is_buy = matches!(command_type, CommandType::PurchaseAuction { .. });
+        let pos = if is_buy {
+            let mine = buy_expected_profit(&command_type);
+            queue
+                .iter()
+                .position(|c| match &c.command_type {
+                    CommandType::PurchaseAuction { .. } => {
+                        buy_expected_profit(&c.command_type) < mine
+                    }
+                    _ => true,
+                })
+                .unwrap_or(queue.len())
+        } else {
+            queue
+                .iter()
+                .position(|c| c.priority > priority)
+                .unwrap_or(queue.len())
+        };
 
         queue.insert(pos, cmd);
 
         // Enforce maximum queue size by removing low-priority droppable
         // commands from the back.  Important commands (sell offers, AH
-        // listings, ManageOrders) are never dropped.
+        // listings and cancels, purchase claims, ManageOrders) are never dropped.
         while queue.len() > MAX_QUEUE_SIZE {
             // Find the last droppable (non-essential) command
             if let Some(drop_idx) = queue.iter().rposition(|c| {
@@ -99,6 +132,11 @@ impl CommandQueue {
                         | CommandType::SellToAuction { .. }
                         | CommandType::ManageOrders { .. }
                         | CommandType::PurchaseAuction { .. }
+                        // The panel has already answered "queued" for a cancel,
+                        // and an unclaimed purchase is stock that isn't listed
+                        // (neither may be dropped).
+                        | CommandType::CancelAuction { .. }
+                        | CommandType::ClaimPurchasedItem
                 )
             }) {
                 let dropped = queue.remove(drop_idx).unwrap();
@@ -177,6 +215,26 @@ impl CommandQueue {
         }
     }
 
+    /// Put the running command back at the front of the queue, behind any
+    /// queued AH buys, with its id unchanged so `contains_command_id` waiters
+    /// keep tracking it. Used to hold listings and claims out of the AH flip
+    /// window while still letting a buy go first.
+    pub fn requeue_current_behind_buys(&self) {
+        // Released before the queue lock: start_current takes queue, then
+        // current, and the opposite order here could deadlock the two.
+        let taken = self.current_command.write().take();
+        if let Some(cmd) = taken {
+            let mut queue = self.queue.write();
+            let pos = queue
+                .iter()
+                .position(|c| !matches!(c.command_type, CommandType::PurchaseAuction { .. }))
+                .unwrap_or(queue.len());
+            queue.insert(pos, cmd);
+            drop(queue);
+            self.notify.notify_one();
+        }
+    }
+
     /// Peek at the next command waiting in the queue (ignoring the
     /// currently-executing command).  Used by the processor loop to detect
     /// higher-priority commands that should preempt the running one.
@@ -184,14 +242,16 @@ impl CommandQueue {
         self.queue.read().front().cloned()
     }
 
-    /// True when a Critical command (an AH buy) is waiting in the queue. The
-    /// processor loop polls this during the inter-command rest so a buy never
-    /// sits through the 200-800 ms anti-spam delay of the previous command.
+    /// True when an AH buy is waiting in the queue. The processor uses this to
+    /// cut the inter-command rest short so a buy never sits through the
+    /// anti-spam delay of the previous command. Only buys count: other Critical
+    /// commands (e.g. a panel-triggered listing) must still respect the rest,
+    /// or back-to-back listings risk "Sending packets too fast" kicks.
     pub fn critical_queued(&self) -> bool {
         self.queue
             .read()
             .front()
-            .is_some_and(|c| c.priority == CommandPriority::Critical)
+            .is_some_and(|c| matches!(c.command_type, CommandType::PurchaseAuction { .. }))
     }
 
     /// Clear all bazaar orders from queue
@@ -258,6 +318,17 @@ impl CommandQueue {
                 return true;
             }
         }
+        self.queue
+            .read()
+            .iter()
+            .any(|c| matches!(c.command_type, CommandType::ManageOrders { .. }))
+    }
+
+    /// Returns true if a ManageOrders command is waiting in the queue, not
+    /// counting the running one: for a running ManageOrders (or a fill seen
+    /// during it) that wants another pass, [`Self::has_manage_orders`] is
+    /// always true.
+    pub fn has_queued_manage_orders(&self) -> bool {
         self.queue
             .read()
             .iter()
@@ -350,6 +421,38 @@ impl Default for CommandQueue {
     }
 }
 
+/// For a command that leaves the bot Idle when it is done without ever going
+/// busy, how long after the bot task finished it the queue may move on while a
+/// buy waits. `None` for everything else (wait for busy, or 250 ms).
+///
+/// A chat line or `/tip` opens no window (75 ms: the chat packet goes out on
+/// the next ECS pass, so the buy's raw `/viewauction` cannot overtake it).
+/// Orders, the cookie check and a purchase only stay Idle when they returned
+/// without sending anything (order limit, duplicate, cookie check off, a
+/// skipped flip). Chat commands that open windows (`/ah`, `/viewauction`, …)
+/// are not on the list.
+pub fn never_busy_settle(command: &CommandType) -> Option<Duration> {
+    match command {
+        CommandType::SendChat { message } => {
+            let m = message.trim_start();
+            let tip = m.get(..4).is_some_and(|h| h.eq_ignore_ascii_case("/tip"))
+                && m[4..].chars().next().is_none_or(char::is_whitespace);
+            (!m.starts_with('/') || tip).then_some(Duration::from_millis(75))
+        }
+        CommandType::BazaarBuyOrder { .. }
+        | CommandType::BazaarSellOrder { .. }
+        | CommandType::CheckCookie
+        | CommandType::PurchaseAuction { .. } => Some(Duration::from_millis(50)),
+        _ => None,
+    }
+}
+
+/// Whether a never-busy command is done: the bot task finished it at least
+/// `settle` ago (`executed_since`, `None` while it runs).
+pub fn never_busy_done(settle: Option<Duration>, executed_since: Option<Duration>) -> bool {
+    matches!((settle, executed_since), (Some(settle), Some(since)) if since >= settle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,8 +478,112 @@ mod tests {
                 purchase_at_ms: None,
                 uuid: Some("abc".into()),
                 list_at: None,
+                received_at: None,
             },
         }
+    }
+
+    fn buy(name: &str, bid: u64, target: u64) -> CommandType {
+        use crate::types::Flip;
+        CommandType::PurchaseAuction {
+            flip: Flip {
+                item_name: name.into(),
+                starting_bid: bid,
+                target,
+                finder: None,
+                profit_perc: None,
+                purchase_at_ms: None,
+                uuid: None,
+                list_at: None,
+                received_at: None,
+            },
+        }
+    }
+
+    fn names(q: &CommandQueue) -> Vec<String> {
+        q.queue
+            .read()
+            .iter()
+            .map(|c| match &c.command_type {
+                CommandType::PurchaseAuction { flip } => flip.item_name.clone(),
+                other => other.display_name().to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn buys_queue_most_profitable_first_ahead_of_other_work() {
+        let q = CommandQueue::new();
+        q.enqueue(CommandType::ClaimSoldItem, CommandPriority::High, false);
+        q.enqueue(
+            buy("small", 1_000_000, 3_000_000),
+            CommandPriority::Critical,
+            false,
+        ); // ~1.9M
+        q.enqueue(
+            buy("big", 10_000_000, 40_000_000),
+            CommandPriority::Critical,
+            false,
+        ); // ~28.6M
+        q.enqueue(
+            buy("small2", 1_000_000, 3_000_000),
+            CommandPriority::Critical,
+            false,
+        ); // tie: after "small"
+        assert_eq!(
+            names(&q),
+            vec!["big", "small", "small2", "claiming sold item"]
+        );
+    }
+
+    #[test]
+    fn requeued_command_keeps_its_id_and_goes_behind_buys() {
+        let q = CommandQueue::new();
+        let id = q.enqueue(CommandType::ClaimSoldItem, CommandPriority::High, false);
+        let started = q.start_current().unwrap();
+        assert_eq!(started.id, id);
+        q.enqueue(
+            buy("flip", 1_000_000, 3_000_000),
+            CommandPriority::Critical,
+            false,
+        );
+        q.requeue_current_behind_buys();
+        assert!(q.contains_command_id(&id));
+        assert_eq!(names(&q), vec!["flip", "claiming sold item"]);
+        assert!(q.critical_queued());
+    }
+
+    #[test]
+    fn a_full_queue_keeps_cancels_and_purchase_claims() {
+        let q = CommandQueue::new();
+        q.enqueue(
+            CommandType::CancelAuction {
+                item_name: "Squid".into(),
+                starting_bid: 34_300_000,
+            },
+            CommandPriority::Critical,
+            false,
+        );
+        q.enqueue(
+            CommandType::ClaimPurchasedItem,
+            CommandPriority::Normal,
+            false,
+        );
+        for _ in 0..MAX_QUEUE_SIZE {
+            q.enqueue(dummy_manage_orders(), CommandPriority::High, false);
+        }
+        // Over the limit only a droppable command goes.
+        q.enqueue(dummy_bazaar_buy(), CommandPriority::Normal, true);
+        let left = q.queue.read();
+        assert!(left
+            .iter()
+            .any(|c| matches!(c.command_type, CommandType::CancelAuction { .. })));
+        assert!(left
+            .iter()
+            .any(|c| matches!(c.command_type, CommandType::ClaimPurchasedItem)));
+        assert!(!left
+            .iter()
+            .any(|c| matches!(c.command_type, CommandType::BazaarBuyOrder { .. })));
     }
 
     #[test]
@@ -423,6 +630,36 @@ mod tests {
     }
 
     #[test]
+    fn buy_jumps_ahead_of_other_critical_commands() {
+        let q = CommandQueue::new();
+        q.enqueue(dummy_manage_orders(), CommandPriority::Critical, false);
+        q.enqueue(dummy_bazaar_buy(), CommandPriority::Normal, true);
+        q.enqueue(dummy_purchase_auction(), CommandPriority::Critical, false);
+        let first = q.start_current().unwrap();
+        assert!(matches!(
+            first.command_type,
+            CommandType::PurchaseAuction { .. }
+        ));
+    }
+
+    #[test]
+    fn buys_keep_arrival_order_among_themselves() {
+        let q = CommandQueue::new();
+        let first = q.enqueue(dummy_purchase_auction(), CommandPriority::Critical, false);
+        let second = q.enqueue(dummy_purchase_auction(), CommandPriority::Critical, false);
+        assert_eq!(q.start_current().unwrap().id, first);
+        q.complete_current();
+        assert_eq!(q.start_current().unwrap().id, second);
+    }
+
+    #[test]
+    fn other_critical_commands_do_not_cut_the_rest_short() {
+        let q = CommandQueue::new();
+        q.enqueue(dummy_manage_orders(), CommandPriority::Critical, false);
+        assert!(!q.critical_queued());
+    }
+
+    #[test]
     fn peek_queued_returns_none_when_empty() {
         let q = CommandQueue::new();
         q.enqueue(dummy_bazaar_buy(), CommandPriority::Normal, true);
@@ -460,6 +697,7 @@ mod tests {
 
         q.enqueue(dummy_manage_orders(), CommandPriority::Normal, false);
         assert!(q.has_manage_orders());
+        assert!(q.has_queued_manage_orders());
     }
 
     #[test]
@@ -471,9 +709,47 @@ mod tests {
         // Start executing it — should still be detected as current
         let _ = q.start_current();
         assert!(q.has_manage_orders());
+        // The running one leaves room for a follow-up pass.
+        assert!(!q.has_queued_manage_orders());
 
         // Complete it — should no longer be detected
         q.complete_current();
         assert!(!q.has_manage_orders());
+    }
+
+    #[test]
+    fn never_busy_commands_finish_early_only_once_the_bot_ran_them() {
+        let chat = |m: &str| CommandType::SendChat { message: m.into() };
+        assert_eq!(
+            never_busy_settle(&chat("/tip all")),
+            Some(Duration::from_millis(75))
+        );
+        assert_eq!(
+            never_busy_settle(&chat("/TIP")),
+            Some(Duration::from_millis(75))
+        );
+        assert_eq!(
+            never_busy_settle(&chat("gg")),
+            Some(Duration::from_millis(75))
+        );
+        // Window-opening chat commands wait for busy or 250 ms as before.
+        assert_eq!(never_busy_settle(&chat("/viewauction abc")), None);
+        assert_eq!(never_busy_settle(&chat("/ah")), None);
+        assert_eq!(never_busy_settle(&chat("/tipsy")), None);
+        assert_eq!(never_busy_settle(&CommandType::ClaimSoldItem), None);
+        assert_eq!(
+            never_busy_settle(&CommandType::CheckCookie),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            never_busy_settle(&dummy_bazaar_buy()),
+            Some(Duration::from_millis(50))
+        );
+
+        let settle = Some(Duration::from_millis(75));
+        assert!(!never_busy_done(settle, None));
+        assert!(!never_busy_done(settle, Some(Duration::from_millis(74))));
+        assert!(never_busy_done(settle, Some(Duration::from_millis(75))));
+        assert!(!never_busy_done(None, Some(Duration::from_secs(1))));
     }
 }

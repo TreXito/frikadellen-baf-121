@@ -41,6 +41,11 @@ pub struct Flip {
     /// list them first. Never present on COFL flips.
     #[serde(default, rename = "listAt")]
     pub list_at: Option<u64>,
+
+    /// When this flip message arrived on the websocket. Local only (never sent
+    /// or parsed); used to time the bot's own reaction up to `/viewauction`.
+    #[serde(skip)]
+    pub received_at: Option<std::time::Instant>,
 }
 
 /// Read `purchaseAt` out of a RAW json flip, with the same rules as
@@ -233,26 +238,26 @@ mod tests {
     }
 
     #[test]
-    fn ah_countdown_never_cuts_off_an_auction_house_workflow() {
+    fn ah_countdown_only_stops_manage_orders() {
         for state in [
             BotState::Startup,
+            BotState::Idle,
+            BotState::GracePeriod,
             BotState::Purchasing,
             BotState::Claiming,
             BotState::ClaimingPurchased,
             BotState::ClaimingSold,
             BotState::CancellingAuction,
+            BotState::Selling,
+            BotState::Bazaar,
+            BotState::InstaSelling,
+            BotState::SellingInventoryBz,
+            BotState::CheckingCookie,
+            BotState::BuyingCookie,
         ] {
             assert!(!state.yields_to_ah_countdown(), "{state:?}");
         }
-        for state in [
-            BotState::Idle,
-            BotState::Bazaar,
-            BotState::ManagingOrders,
-            BotState::InstaSelling,
-            BotState::SellingInventoryBz,
-        ] {
-            assert!(state.yields_to_ah_countdown(), "{state:?}");
-        }
+        assert!(BotState::ManagingOrders.yields_to_ah_countdown());
     }
 }
 
@@ -291,8 +296,9 @@ impl BotState {
         matches!(self, BotState::Idle | BotState::GracePeriod)
     }
 
-    /// Whether COFL's "flips in 10 seconds" countdown may cut this workflow off
-    /// (forget the open window and drop to Idle) to free the bot for AH flips.
+    /// Whether COFL's "flips in 10 seconds" countdown may stop this workflow
+    /// early. Only Manage Orders does, at a settled point; everything else
+    /// finishes.
     ///
     /// Auction House workflows are never cut off. Their next window is usually
     /// already in flight when the countdown lands: on 2026-12-01 a claim clicked
@@ -301,16 +307,12 @@ impl BotState {
     /// buy flow, which pre-clicked a confirm window that never opened. That click
     /// into a non-existent container was followed by a 30-day Watchdog ban.
     /// These flows finish in a second or two, long before the flips arrive.
+    ///
+    /// Bazaar orders finish too: they take 8 s at most, the flips land about
+    /// 10 s after the countdown, and a buy that comes earlier takes the order
+    /// over through the queue at once.
     pub fn yields_to_ah_countdown(&self) -> bool {
-        !matches!(
-            self,
-            BotState::Startup
-                | BotState::Purchasing
-                | BotState::Claiming
-                | BotState::ClaimingPurchased
-                | BotState::ClaimingSold
-                | BotState::CancellingAuction
-        )
+        matches!(self, BotState::ManagingOrders)
     }
 }
 

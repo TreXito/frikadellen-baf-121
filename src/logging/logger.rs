@@ -56,6 +56,12 @@ fn default_filter() -> EnvFilter {
         // reads like a security warning and lands in front of customers. Real
         // rustls problems are logged at error and still come through.
         .add_directive("rustls::msgs::handshake=error".parse().unwrap())
+        // "The client's Event channel has more than 1,000 items!": logged once
+        // per process when the login burst (island chunks and entities)
+        // briefly queues events; the queue drains within a second. Every
+        // warning in azalea::swarm is one of these queue-size notes; its
+        // errors still come through.
+        .add_directive("azalea::swarm=error".parse().unwrap())
 }
 
 pub fn init_logger() -> Result<()> {
@@ -67,6 +73,15 @@ pub fn init_logger() -> Result<()> {
 
     // Create file appender
     let file_appender = RollingFileAppender::new(Rotation::NEVER, &logs_dir, "latest.log");
+    // Write the log file from a background thread. Every COFL message is logged
+    // in full, and doing that write inline put a disk write in front of every
+    // flip. `lossy(false)` makes a full queue wait instead of dropping lines.
+    let (file_writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .lossy(false)
+        .finish(file_appender);
+    if let Ok(mut slot) = LOG_GUARD.lock() {
+        *slot = Some(guard);
+    }
 
     // Create filter with specific rules to suppress noise.
     // Azalea library crates emit harmless errors & warnings (e.g. set_equipment
@@ -87,7 +102,7 @@ pub fn init_logger() -> Result<()> {
         )
         .with(
             fmt::layer()
-                .with_writer(file_appender)
+                .with_writer(file_writer)
                 .with_ansi(false)
                 .with_target(true),
         )
@@ -98,6 +113,80 @@ pub fn init_logger() -> Result<()> {
         logs_dir.join("latest.log")
     );
     Ok(())
+}
+
+/// Write every panic to latest.log before the default handler runs. Without
+/// this a panic in a background task only shows on the console.
+///
+/// Does not go through `tracing`: the panicking thread may be inside the logger,
+/// and a full log queue makes writers wait. It appends one line to the file
+/// itself and takes no lock of ours, so it can't deadlock.
+pub fn install_panic_hook() {
+    let log_file = get_logs_dir().join("latest.log");
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("(no message)");
+        let location = info.location().map(|l| l.to_string());
+        let line = panic_line(
+            std::thread::current().name().unwrap_or("unnamed"),
+            location.as_deref().unwrap_or("unknown location"),
+            message,
+        );
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&log_file)
+        {
+            // One write call, so it can't mix with a line of the log writer.
+            let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+        }
+        default_hook(info);
+    }));
+}
+
+/// One log line for a panic, in the layout of the other lines.
+fn panic_line(thread: &str, location: &str, message: &str) -> String {
+    format!(
+        "{} ERROR frikadellen_baf::panic: thread '{}' panicked at {}: {}\n",
+        chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ"),
+        thread,
+        location,
+        message.replace('\n', " | ")
+    )
+}
+
+/// Keeps the background log writer alive; dropping it flushes queued lines.
+static LOG_GUARD: std::sync::Mutex<Option<tracing_appender::non_blocking::WorkerGuard>> =
+    std::sync::Mutex::new(None);
+
+/// Write out any log lines still queued for the background writer. Call this
+/// right before the process exits or re-execs itself, which skips destructors.
+/// Logging to the file stops after this, so only use it on the way out.
+pub fn flush_logs() {
+    if let Ok(mut slot) = LOG_GUARD.lock() {
+        slot.take();
+    }
+}
+
+/// Flushes the log file when dropped. Hold one for the lifetime of `main` so a
+/// normal return (or a panic unwinding out of main) still writes the last lines.
+pub struct FlushLogsOnDrop;
+
+impl Drop for FlushLogsOnDrop {
+    fn drop(&mut self) {
+        flush_logs();
+    }
+}
+
+/// Flush the log file, then exit. Use instead of `std::process::exit`.
+pub fn exit_process(code: i32) -> ! {
+    flush_logs();
+    std::process::exit(code)
 }
 
 pub fn get_logs_dir() -> PathBuf {
@@ -336,6 +425,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_panic_is_one_log_line_with_thread_and_location() {
+        let line = panic_line("tokio-rt-worker", "src/main.rs:12:5", "left\nright");
+        assert!(line.contains("Z ERROR "), "{line}");
+        assert!(
+            line.ends_with("thread 'tokio-rt-worker' panicked at src/main.rs:12:5: left | right\n"),
+            "{line}"
+        );
+        assert_eq!(line.matches('\n').count(), 1);
+    }
+
+    #[test]
     fn test_remove_color_codes() {
         let text = "§f[§4BAF§f]: §aHello §eWorld";
         let clean = remove_color_codes(text);
@@ -454,6 +554,19 @@ mod tests {
             seen.is_empty(),
             "the per-connection SNI warning must not reach the console, got: {seen:?}"
         );
+    }
+
+    /// The once-per-login event-queue note is noise; swarm errors are not.
+    #[test]
+    fn the_event_channel_note_is_hidden_but_swarm_errors_are_not() {
+        let seen = targets_passing_default_filter(|| {
+            tracing::warn!(
+                target: "azalea::swarm",
+                "The client's Event channel has more than 1,000 items!"
+            );
+            tracing::error!(target: "azalea::swarm", "something actually broke");
+        });
+        assert_eq!(seen.len(), 1, "only the error may pass, got: {seen:?}");
     }
 
     /// Suppressing the noise must not blind us to genuine TLS failures.

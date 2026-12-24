@@ -181,6 +181,28 @@ pub fn note_own_listing(item_name: &str, price: i64) {
     save_own_listings();
 }
 
+/// This account's listings of `item_name` (exact normalized name) recorded
+/// at or after `since_secs` (unix): how many distinct prices it went up at,
+/// and when the listing at `price` was last recorded. Used to tell relisted
+/// items from fresh ones.
+pub fn listing_stats(item_name: &str, price: i64, since_secs: u64) -> (usize, Option<u64>) {
+    let name = normalize_item_name(item_name);
+    if name.is_empty() {
+        return (0, None);
+    }
+    let own = OWN_LISTINGS.read();
+    let mine: Vec<&OwnAuction> = own
+        .iter()
+        .filter(|l| l.name == name && l.recorded_at >= since_secs)
+        .collect();
+    let at_price = mine
+        .iter()
+        .filter(|l| l.prices.contains(&price))
+        .map(|l| l.recorded_at)
+        .max();
+    (mine.len(), at_price)
+}
+
 fn prune(listings: &mut Vec<OwnAuction>) {
     let cutoff = now_secs().saturating_sub(LISTING_TTL_SECS);
     listings.retain(|l| l.recorded_at >= cutoff);
@@ -243,7 +265,9 @@ fn save_own_listings() {
         }
         match serde_json::to_string(&listings) {
             Ok(json) => {
-                if let Err(e) = std::fs::write(persistence_path(), json) {
+                if let Err(e) =
+                    crate::utils::write_atomic(&persistence_path(), json.as_bytes(), false)
+                {
                     warn!(
                         "[AuctionOwnership] Failed to write own_auctions.json: {}",
                         e

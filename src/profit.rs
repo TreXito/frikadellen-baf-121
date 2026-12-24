@@ -32,7 +32,8 @@ fn push_point(points: &mut Vec<ProfitPoint>, point: ProfitPoint) {
     *points = decimated;
 }
 
-/// Thread-safe profit tracker for AH and Bazaar realized profits.
+/// Thread-safe profit tracker for AH and Bazaar realized profits, both booked
+/// when the money arrives (`ah_ledger`, `bazaar_ledger`).
 pub struct ProfitTracker {
     inner: Mutex<ProfitTrackerInner>,
 }
@@ -42,11 +43,12 @@ struct ProfitTrackerInner {
     bz_points: Vec<ProfitPoint>,
     ah_total: i64,
     bz_total: i64,
-    /// Coflnet's REALIZED AH total for the session window (`/cofl profit`), i.e.
-    /// what actually landed in the purse from sales. `ah_total` above is the
-    /// THEORETICAL figure accrued at purchase time (target − price − fee), so
-    /// the two are deliberately separate: the realized number is only known
-    /// once Coflnet answers, and is `None` until it does.
+    /// Session uptime (seconds) at which both totals started at 0. Not 0 when
+    /// uptime was carried over from an earlier run but the profit was not; a
+    /// rate over the whole uptime would then be too low.
+    period_start_secs: u64,
+    /// Coflnet's own AH total for the session window (`/cofl profit`), kept
+    /// apart from `ah_total`. `None` until Coflnet answers.
     realized_ah: Option<i64>,
     /// Unix seconds when `realized_ah` was last refreshed, so consumers can say
     /// how stale the figure is instead of presenting it as live.
@@ -69,6 +71,7 @@ impl ProfitTracker {
                 bz_points: vec![(now, 0)],
                 ah_total: 0,
                 bz_total: 0,
+                period_start_secs: 0,
                 realized_ah: None,
                 realized_ah_at: 0,
             }),
@@ -146,12 +149,38 @@ impl ProfitTracker {
             .and_then(|i| i.realized_ah.map(|v| (v, i.realized_ah_at)))
     }
 
+    /// Set the session uptime at which both totals started counting.
+    pub fn set_period_start(&self, uptime_secs: u64) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.period_start_secs = uptime_secs;
+        }
+    }
+
+    pub fn period_start(&self) -> u64 {
+        self.inner.lock().map(|i| i.period_start_secs).unwrap_or(0)
+    }
+
+    /// Online seconds the totals cover, given the session uptime. Every "per
+    /// hour" figure divides by this.
+    pub fn profit_seconds(&self, uptime_secs: u64) -> u64 {
+        uptime_secs.saturating_sub(self.period_start())
+    }
+
     /// Get totals: (ah_total, bz_total)
     pub fn totals(&self) -> (i64, i64) {
         self.inner
             .lock()
             .map(|i| (i.ah_total, i.bz_total))
             .unwrap_or((0, 0))
+    }
+}
+
+/// Coins per hour, 0 when no time has passed.
+pub fn per_hour(coins: i64, secs: u64) -> f64 {
+    if secs == 0 {
+        0.0
+    } else {
+        coins as f64 * 3600.0 / secs as f64
     }
 }
 
@@ -180,6 +209,17 @@ mod tests {
         );
         // The running total must remain correct despite downsampling.
         assert_eq!(tracker.totals().0, (MAX_POINTS * 3) as i64);
+    }
+
+    #[test]
+    fn rate_covers_only_the_profit_period() {
+        let tracker = ProfitTracker::new();
+        assert_eq!(tracker.profit_seconds(7200), 7200);
+        tracker.set_period_start(3600);
+        assert_eq!(tracker.profit_seconds(7200), 3600);
+        assert_eq!(tracker.profit_seconds(10), 0);
+        assert_eq!(per_hour(500, tracker.profit_seconds(5400)), 1000.0);
+        assert_eq!(per_hour(500, 0), 0.0);
     }
 
     #[test]

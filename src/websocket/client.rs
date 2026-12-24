@@ -47,6 +47,37 @@ fn reset_auth_state_for_region_switch() {
     COFL_AUTH_LINK_SHOWN.store(false, Ordering::Relaxed);
 }
 
+/// Our Minecraft UUID, from Coflnet's `loggedIn` message. `None` until then.
+static OWN_UUID: parking_lot::RwLock<Option<String>> = parking_lot::RwLock::new(None);
+
+/// Same UUID, ignoring dashes and case.
+fn same_uuid(a: &str, b: &str) -> bool {
+    let hex = |s: &str| -> Vec<u8> {
+        s.bytes()
+            .filter(|c| *c != b'-')
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    hex(a) == hex(b)
+}
+
+/// Whether a raw flip is an auction `own_uuid` listed: Coflnet also sends our
+/// own listings as flips. Hypixel refuses the buy
+/// and a sold one would get a claim click, so they must never be opened.
+/// False when either side is unknown.
+fn is_own_auction(flip: &serde_json::Value, own_uuid: Option<&str>) -> bool {
+    let nested = flip.get("auction");
+    let seller = flip
+        .get("seller")
+        .or_else(|| nested.and_then(|a| a.get("seller")))
+        .or_else(|| nested.and_then(|a| a.get("auctioneerId")))
+        .and_then(|s| s.as_str());
+    match (seller, own_uuid) {
+        (Some(seller), Some(own)) => !own.is_empty() && same_uuid(seller, own),
+        _ => false,
+    }
+}
+
 /// True when a websocket URL points at Coflnet rather than the private
 /// baf-flip-finder, identified by "coflnet" in the host or a "/modsocket" path.
 /// Anything else is the finder (e.g. ws://127.0.0.1:15101), which speaks its own
@@ -99,6 +130,190 @@ fn cofl_tls_connector() -> Option<Connector> {
 
 /// Read the `"type"` field of a modsocket message without failing on shape
 /// quirks (missing `data`, non-string `data`, …).
+/// A connection must have lasted this long for its drop to get the fast
+/// first retry: one the server keeps closing right away backs off as before,
+/// so a fast retry can never turn into a reconnect storm.
+const FAST_RETRY_MIN_UPTIME: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long to wait before the first reconnect after a drop: 0.6-1.4 s
+/// (`unit` in [0, 1) spreads it) after a connection that lasted
+/// [`FAST_RETRY_MIN_UPTIME`], else the old 5 s.
+fn first_retry_delay_ms(uptime: std::time::Duration, unit: f64) -> u64 {
+    if uptime >= FAST_RETRY_MIN_UPTIME {
+        600 + (unit.clamp(0.0, 1.0) * 800.0) as u64
+    } else {
+        5_000
+    }
+}
+
+type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, Message>;
+
+/// Quiet this long, the socket gets a WebSocket ping. Coflnet normally sends
+/// something every minute (longest silence in four days: 59.0 s).
+const PING_AFTER_SILENCE: std::time::Duration = std::time::Duration::from_secs(65);
+/// Nothing at all this long after that ping, not even the pong: the socket is
+/// dead without a reset.
+const PONG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+/// Give up on one reconnect attempt (slowest good one seen: 5.4 s).
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// A send that blocks this long is on a dead socket. It holds the write lock
+/// the reconnect needs.
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a socket may be quiet before it is pinged. Doubles (up to 8x) per
+/// connection in a row that ended silent without ever being up for a minute,
+/// so a server that is only quiet isn't redialled every 90 s.
+fn ping_after(silent_in_a_row: u32) -> std::time::Duration {
+    PING_AFTER_SILENCE * (1u32 << silent_in_a_row.min(3))
+}
+
+/// Wait after the `failures`-th failed reconnect in a row: 3, 6, 12 ... 60 s.
+fn retry_backoff_secs(failures: u32) -> u64 {
+    (3u64 << failures.saturating_sub(1).min(5)).min(60)
+}
+
+/// Send with a time limit that includes waiting for the write lock.
+async fn send_bounded(
+    write: &Mutex<WsSink>,
+    message: Message,
+    limit: std::time::Duration,
+) -> Result<()> {
+    tokio::time::timeout(limit, async {
+        let mut write = write.lock().await;
+        let sent = write.send(message).await;
+        sent
+    })
+    .await
+    .context("WebSocket send timed out")?
+    .context("Failed to send message to WebSocket")
+}
+
+/// Failures in a row (failed attempts, or connections that ended within a
+/// minute) on a regional host before going back to the entry URL.
+const REGION_FALLBACK_AFTER: u32 = 3;
+/// How long redirects to a regional host that failed are ignored. The entry
+/// host repeats its redirect on every connect, so without this the bot would
+/// bounce between the two.
+const REGION_AVOID: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// A regional host that sends us elsewhere sooner than this doesn't want us.
+const REGION_MIN_STAY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Host (and port) of a websocket URL.
+fn ws_host(url: &str) -> &str {
+    let rest = url
+        .strip_prefix("wss://")
+        .or_else(|| url.strip_prefix("ws://"))
+        .unwrap_or(url);
+    rest.split(['/', '?']).next().unwrap_or(rest)
+}
+
+/// Target of a `/cofl connect <url>` command, `None` for any other command.
+pub fn cofl_connect_target(command: &str) -> Option<&str> {
+    let mut parts = command.split_whitespace();
+    let prefix = parts.next()?;
+    if !prefix.eq_ignore_ascii_case("/cofl") && !prefix.eq_ignore_ascii_case("/baf") {
+        return None;
+    }
+    if parts.next()? != "connect" {
+        return None;
+    }
+    parts.next()
+}
+
+/// Which host the socket dials: the configured entry URL, or the regional host
+/// Coflnet redirected us to. Lives only in memory; the config keeps the entry.
+struct RegionRoute {
+    /// Query string included, like `current_url`.
+    entry_url: String,
+    current_url: String,
+    /// When `current_url` was chosen.
+    since: std::time::Instant,
+    failures: u32,
+    /// The region already fell back once without a good connection since: the
+    /// next failure is enough. The first time gets another try, because an
+    /// outage on our side fails the same way.
+    second_try: bool,
+    /// Regional host whose redirects are ignored, and until when.
+    avoid: Option<(String, std::time::Instant)>,
+}
+
+impl RegionRoute {
+    fn new(entry_url: String, now: std::time::Instant) -> Self {
+        Self {
+            current_url: entry_url.clone(),
+            entry_url,
+            since: now,
+            failures: 0,
+            second_try: false,
+            avoid: None,
+        }
+    }
+
+    fn on_region(&self) -> bool {
+        ws_host(&self.current_url) != ws_host(&self.entry_url)
+    }
+
+    /// Whether to follow a redirect: not to where we are, nor to a host that
+    /// failed recently.
+    fn accepts(&self, new_url: &str, now: std::time::Instant) -> bool {
+        let host = ws_host(new_url);
+        let avoided = self
+            .avoid
+            .as_ref()
+            .is_some_and(|(avoid, until)| avoid.as_str() == host && now < *until);
+        host != ws_host(&self.current_url) && !avoided
+    }
+
+    fn avoid_current(&mut self, now: std::time::Instant) {
+        self.avoid = Some((ws_host(&self.current_url).to_string(), now + REGION_AVOID));
+    }
+
+    /// Follow a redirect. False when it is ignored.
+    fn redirect(&mut self, new_url: &str, now: std::time::Instant) -> bool {
+        if !self.accepts(new_url, now) {
+            return false;
+        }
+        if self.on_region() && now.duration_since(self.since) < REGION_MIN_STAY {
+            self.avoid_current(now);
+        }
+        let query = self
+            .entry_url
+            .split_once('?')
+            .map(|(_, q)| format!("?{}", q))
+            .unwrap_or_default();
+        self.current_url = format!("{}{}", normalize_ws_url(new_url), query);
+        self.since = now;
+        self.failures = 0;
+        true
+    }
+
+    /// A failed attempt or a connection that ended at once. `refused`: the
+    /// host answered and said no. True when the socket goes back to the entry.
+    fn note_failure(&mut self, refused: bool, now: std::time::Instant) -> bool {
+        if !self.on_region() {
+            return false;
+        }
+        self.failures += 1;
+        if !refused && !self.second_try && self.failures < REGION_FALLBACK_AFTER {
+            return false;
+        }
+        if refused || self.second_try {
+            self.avoid_current(now);
+        }
+        self.second_try = true;
+        self.failures = 0;
+        self.current_url = self.entry_url.clone();
+        self.since = now;
+        true
+    }
+
+    /// A connection stayed up.
+    fn note_good(&mut self) {
+        self.failures = 0;
+        self.second_try = false;
+    }
+}
+
 fn peek_msg_type(text: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(text)
         .ok()?
@@ -163,7 +378,7 @@ pub enum CoflEvent {
 pub struct CoflWebSocket {
     #[allow(dead_code)]
     tx: mpsc::UnboundedSender<CoflEvent>,
-    write: Arc<Mutex<SplitSink<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, Message>>>,
+    write: Arc<Mutex<WsSink>>,
     /// True when this socket points at the private baf-flip-finder rather than
     /// Coflnet. Only the finder speaks the `{type:"inventory"}` pricing/listing
     /// protocol; Coflnet can't parse it, so sending inventory there just spams
@@ -171,12 +386,12 @@ pub struct CoflWebSocket {
     /// this is set — on a COFL-primary deployment the finder is reached through
     /// its own dedicated feed/lister sockets instead.
     is_finder: bool,
-    /// The URL the read task reconnects to, query string included. Shared so a
-    /// COFL region switch can repoint the socket at a regional host WITHOUT
-    /// touching the user's config (see [`Self::switch_region`]).
-    full_url: Arc<Mutex<String>>,
+    /// Where the read task reconnects to. Shared so a COFL region switch can
+    /// repoint the socket at a regional host WITHOUT touching the user's
+    /// config (see [`Self::switch_region`]).
+    route: Arc<parking_lot::Mutex<RegionRoute>>,
     /// Bumped to kick the read task off the current connection so it picks the
-    /// new [`Self::full_url`] up immediately.
+    /// new [`Self::route`] up immediately.
     switch_tx: watch::Sender<u64>,
 }
 
@@ -203,7 +418,7 @@ impl CoflWebSocket {
         info!("Connecting to Coflnet WebSocket: {}", url);
 
         let (ws_stream, _) =
-            connect_async_tls_with_config(&full_url, None, false, cofl_tls_connector())
+            connect_async_tls_with_config(&full_url, None, true, cofl_tls_connector())
                 .await
                 .context("Failed to connect to WebSocket")?;
 
@@ -214,30 +429,70 @@ impl CoflWebSocket {
         let write_for_task = write.clone();
         let (tx, rx) = mpsc::unbounded_channel();
         let tx_clone = tx.clone();
-        let full_url = Arc::new(Mutex::new(full_url));
-        let full_url_for_task = full_url.clone();
+        let route = Arc::new(parking_lot::Mutex::new(RegionRoute::new(
+            full_url,
+            std::time::Instant::now(),
+        )));
+        let route_for_task = route.clone();
         let (switch_tx, mut switch_rx) = watch::channel(0u64);
 
         // Spawn task to handle incoming messages, with automatic reconnection
         tokio::spawn(async move {
+            // When the current connection came up: only one that lasted
+            // retries fast after a drop (see first_retry_delay_ms).
+            let mut connected_at = tokio::time::Instant::now();
+            let mut silent_in_a_row = 0u32;
             loop {
                 // A region switch reconnects immediately; a dropped connection
                 // backs off so a server-side outage isn't hammered.
                 let mut switched = false;
+                let mut silent = false;
+                let mut pinged = false;
+                let mut last_message_at = connected_at;
                 // ── inner read loop ───────────────────────────────────────────
                 loop {
+                    let quiet_limit = if pinged {
+                        PONG_TIMEOUT
+                    } else {
+                        ping_after(silent_in_a_row)
+                    };
                     let message = tokio::select! {
                         // `switch_region` bumped the URL. Abandon this connection
                         // so the reconnect below picks the new host up. Cancelling
                         // `read.next()` here is safe: the stream buffers partial
                         // frames internally, so nothing is lost mid-message.
-                        _ = switch_rx.changed() => {
+                        // (`Ok`: an extra socket's client is dropped, and the
+                        // closed channel must not read as a switch.)
+                        Ok(()) = switch_rx.changed() => {
                             info!("[WS] Region switch requested — dropping current connection");
                             switched = true;
                             break;
                         }
+                        // Re-armed by every message.
+                        _ = tokio::time::sleep(quiet_limit), if !is_finder => {
+                            if pinged {
+                                warn!(
+                                    "[WS] Connection is dead: nothing for {}s, not even a pong — reconnecting",
+                                    last_message_at.elapsed().as_secs()
+                                );
+                                silent = true;
+                                break;
+                            }
+                            pinged = true;
+                            let ping = Message::Ping(Vec::new());
+                            if let Err(e) =
+                                send_bounded(&write_for_task, ping, std::time::Duration::from_secs(2)).await
+                            {
+                                debug!("[WS] Keepalive ping failed: {}", e);
+                            }
+                            continue;
+                        }
                         message = read.next() => message,
                     };
+                    if matches!(message, Some(Ok(_))) {
+                        pinged = false;
+                        last_message_at = tokio::time::Instant::now();
+                    }
                     match message {
                         Some(Ok(Message::Text(text))) => {
                             // Protocol housekeeping at the socket layer so it
@@ -252,8 +507,10 @@ impl CoflWebSocket {
                             match peek_msg_type(&text).as_deref() {
                                 Some("ping") => {
                                     let pong = build_pong(&text);
-                                    let mut w = write_for_task.lock().await;
-                                    if let Err(e) = w.send(Message::Text(pong)).await {
+                                    let pong = Message::Text(pong);
+                                    if let Err(e) =
+                                        send_bounded(&write_for_task, pong, SEND_TIMEOUT).await
+                                    {
                                         error!("Failed to send pong: {}", e);
                                     }
                                 }
@@ -290,6 +547,21 @@ impl CoflWebSocket {
                 }
 
                 // ── reconnection loop ─────────────────────────────────────────
+                // Up until its last message, not until we noticed it was dead.
+                let stayed = last_message_at.duration_since(connected_at);
+                if stayed >= FAST_RETRY_MIN_UPTIME {
+                    route_for_task.lock().note_good();
+                    silent_in_a_row = 0;
+                } else if !switched
+                    && route_for_task
+                        .lock()
+                        .note_failure(false, std::time::Instant::now())
+                {
+                    Self::announce_region_fallback("its connections keep ending at once");
+                }
+                if silent {
+                    silent_in_a_row += 1;
+                }
                 if !switched {
                     let _ = tx_clone.send(CoflEvent::ChatMessage(
                         "§f[§4BAF§f]: §cWebSocket disconnected — reconnecting...".to_string(),
@@ -297,33 +569,74 @@ impl CoflWebSocket {
                 }
 
                 let mut backoff_secs = if switched { 0 } else { 5u64 };
+                let mut failures = 0u32;
+                // The first retry after a drop of a connection that had been up
+                // a while comes after ~1 s, not 5 s, so fewer flips are missed.
+                // Later retries keep the backoff.
+                let mut first_wait_ms = if switched {
+                    0
+                } else {
+                    first_retry_delay_ms(stayed, rand::random::<f64>())
+                };
                 loop {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(backoff_secs)).await;
+                    if first_wait_ms > 0 {
+                        tokio::time::sleep(tokio::time::Duration::from_millis(first_wait_ms)).await;
+                        first_wait_ms = 0;
+                    } else {
+                        tokio::time::sleep(tokio::time::Duration::from_secs(backoff_secs)).await;
+                    }
                     // Re-read every attempt: a switch may land while we are backing off.
-                    let full_url = full_url_for_task.lock().await.clone();
-                    match connect_async_tls_with_config(
-                        &full_url,
-                        None,
-                        false,
-                        cofl_tls_connector(),
+                    let full_url = route_for_task.lock().current_url.clone();
+                    let attempt = match tokio::time::timeout(
+                        CONNECT_TIMEOUT,
+                        connect_async_tls_with_config(
+                            &full_url,
+                            None,
+                            true, // TCP_NODELAY
+                            cofl_tls_connector(),
+                        ),
                     )
                     .await
                     {
-                        Ok((new_stream, _)) => {
+                        Ok(Ok((new_stream, _))) => Ok(new_stream),
+                        Ok(Err(e)) => {
+                            let refused = matches!(
+                                &e,
+                                tokio_tungstenite::tungstenite::Error::Http(response)
+                                    if response.status().is_client_error()
+                            );
+                            Err((refused, e.to_string()))
+                        }
+                        Err(_) => Err((
+                            false,
+                            format!("no answer within {}s", CONNECT_TIMEOUT.as_secs()),
+                        )),
+                    };
+                    match attempt {
+                        Ok(new_stream) => {
                             let (new_write, new_read) = new_stream.split();
                             *write_for_task.lock().await = new_write;
                             read = new_read;
+                            connected_at = tokio::time::Instant::now();
                             info!("[WS] Reconnected to COFL WebSocket");
                             let _ = tx_clone.send(CoflEvent::ChatMessage(
                                 "§f[§4BAF§f]: §aWebSocket reconnected!".to_string(),
                             ));
                             break;
                         }
-                        Err(e) => {
-                            backoff_secs = (backoff_secs * 2).clamp(5, 60);
+                        Err((refused, reason)) => {
+                            failures += 1;
+                            backoff_secs = retry_backoff_secs(failures);
+                            let fell_back = route_for_task
+                                .lock()
+                                .note_failure(refused, std::time::Instant::now());
+                            if fell_back {
+                                Self::announce_region_fallback(&reason);
+                                backoff_secs = 1;
+                            }
                             error!(
                                 "[WS] Reconnection failed (retry in {}s): {}",
-                                backoff_secs, e
+                                backoff_secs, reason
                             );
                         }
                     }
@@ -337,7 +650,7 @@ impl CoflWebSocket {
                 tx,
                 write,
                 is_finder,
-                full_url,
+                route,
                 switch_tx,
             },
             rx,
@@ -367,19 +680,41 @@ impl CoflWebSocket {
     /// never re-arms because it thinks the auth link was already shown, and a
     /// regional host that silently doesn't recognise the session just goes
     /// quiet — connected, but never fed another flip — with no error anywhere.
-    pub async fn switch_region(&self, new_url: &str) {
-        let normalized = normalize_ws_url(new_url);
-        let mut full_url = self.full_url.lock().await;
-        let query = full_url
-            .split_once('?')
-            .map(|(_, q)| format!("?{}", q))
-            .unwrap_or_default();
-        *full_url = format!("{}{}", normalized, query);
-        drop(full_url);
+    ///
+    /// Returns false, changing nothing, for a redirect that is ignored (see
+    /// [`Self::accepts_region`]).
+    pub async fn switch_region(&self, new_url: &str) -> bool {
+        let accepted = self
+            .route
+            .lock()
+            .redirect(new_url, std::time::Instant::now());
+        if !accepted {
+            return false;
+        }
         reset_auth_state_for_region_switch();
         // Wakes the read task, which drops the current connection and dials the
         // URL just stored.
         self.switch_tx.send_modify(|n| *n = n.wrapping_add(1));
+        true
+    }
+
+    /// Whether a redirect to `new_url` would be followed: false when the socket
+    /// is already set to that host, or the host failed or turned us away in the
+    /// last 30 minutes.
+    pub fn accepts_region(&self, new_url: &str) -> bool {
+        self.route
+            .lock()
+            .accepts(new_url, std::time::Instant::now())
+    }
+
+    /// The read task went back from a regional host to the entry URL: a new
+    /// host, so the auth state starts clean as in [`Self::switch_region`].
+    fn announce_region_fallback(reason: &str) {
+        warn!(
+            "[RegionSwitch] Regional host failed ({}) — back to the entry URL",
+            reason
+        );
+        reset_auth_state_for_region_switch();
     }
 
     /// True when this socket points at the private baf-flip-finder rather than
@@ -438,14 +773,32 @@ impl CoflWebSocket {
         }
     }
 
+    /// Remember Coflnet's challenge dialog ("The auction for X was overvalued on
+    /// purpose …") so the bot neither buys that flip nor lists it at the fake
+    /// target. Only Coflnet's own messages count (see `crate::challenge`).
+    fn note_challenge_dialog(parts: &[&str]) {
+        if let Some((item, estimate)) = crate::challenge::note_cofl_chat(parts) {
+            warn!(
+                "[Challenge] Coflnet says the flip for \"{}\" was overvalued on purpose (sell at/under {}): it won't be bought, and a bought one is listed at no more than that",
+                item,
+                estimate.map_or_else(|| "?".to_string(), |e| e.to_string())
+            );
+        }
+    }
+
     fn handle_message(text: &str, tx: &mpsc::UnboundedSender<CoflEvent>) -> Result<()> {
+        // Taken first, so flip reaction timing includes our own parsing.
+        let received_at = std::time::Instant::now();
         info!("[COFL <-] {}", text);
 
         // baf-flip-finder protocol: when this socket points at the private
         // finder instead of Coflnet (finder-only mode), its messages are
         // {type:'flip', flip:{…}} / welcome / filters / pong — translate flips
         // into the normal pipeline and ignore the rest quietly.
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+        // Parse once; both protocols below work from this value.
+        let v: serde_json::Value =
+            serde_json::from_str(text).context("Failed to parse WebSocket message")?;
+        {
             match v.get("type").and_then(|t| t.as_str()) {
                 Some("flip") if v.get("flip").is_some() => {
                     let f = &v["flip"];
@@ -462,6 +815,7 @@ impl CoflWebSocket {
                         purchase_at_ms: crate::types::purchase_at_from_json(f),
                         uuid: f.get("uuid").and_then(|x| x.as_str()).map(String::from),
                         list_at: f.get("listAt").and_then(|x| x.as_u64()),
+                        received_at: Some(received_at),
                     };
                     if flip.starting_bid > 0 && flip.target > 0 && flip.uuid.is_some() {
                         debug!("Parsed finder flip: {}", flip.item_name);
@@ -481,9 +835,7 @@ impl CoflWebSocket {
         }
 
         let msg: WebSocketMessage =
-            serde_json::from_str(text).context("Failed to parse WebSocket message")?;
-
-        info!("[COFL <-] type={} data={}", msg.msg_type, msg.data);
+            serde_json::from_value(v).context("Failed to parse WebSocket message")?;
 
         match msg.msg_type.as_str() {
             "loggedIn" => {
@@ -498,6 +850,12 @@ impl CoflWebSocket {
                     // If the field is missing, receiving `loggedIn` at all still
                     // means the session is established, so default to true.
                     .unwrap_or(true);
+                let uuid = parse_message_data::<serde_json::Value>(&msg.data)
+                    .ok()
+                    .and_then(|v| v.get("uuid").and_then(|u| u.as_str()).map(String::from));
+                if let Some(uuid) = uuid {
+                    *OWN_UUID.write() = Some(uuid);
+                }
                 if verified {
                     // Publish the auth state for the startup sequence's
                     // "sign into COFL first" gate, before the event even reaches
@@ -511,11 +869,17 @@ impl CoflWebSocket {
                 // this very flip clears the gate (same ordered channel).
                 Self::note_authenticated_traffic(tx);
                 if let Ok(value) = parse_message_data::<serde_json::Value>(&msg.data) {
+                    let own = is_own_auction(&value, OWN_UUID.read().as_deref());
+                    if own {
+                        info!("[SelfBuy] That flip is our own auction — skipped");
+                        return Ok(());
+                    }
                     // Normalize: COFL sends itemName/startingBid nested inside "auction"
                     // but also provides "id" at the top level as the auction UUID.
                     // Promote auction sub-fields to the top level when missing there.
                     let normalized = normalize_flip_value(value);
-                    if let Ok(flip) = serde_json::from_value::<Flip>(normalized) {
+                    if let Ok(mut flip) = serde_json::from_value::<Flip>(normalized) {
+                        flip.received_at = Some(received_at);
                         debug!("Parsed auction flip: {:?}", flip.item_name);
                         let _ = tx.send(CoflEvent::AuctionFlip(flip));
                     }
@@ -560,6 +924,9 @@ impl CoflWebSocket {
             "chatMessage" | "writeToChat" => {
                 // Try to parse as array of chat messages (most common for chatMessage)
                 if let Ok(messages) = parse_message_data::<Vec<ChatMessage>>(&msg.data) {
+                    // Coflnet's "overvalued on purpose" dialog (challenge flip).
+                    let parts: Vec<&str> = messages.iter().map(|m| m.text.as_str()).collect();
+                    Self::note_challenge_dialog(&parts);
                     // Check if this looks like a licenses list response and emit a
                     // LicenseList event so the main loop can auto-detect the license
                     // index for the current IGN.
@@ -586,6 +953,7 @@ impl CoflWebSocket {
                         let _ = tx.send(CoflEvent::ChatMessage(msg_with_ref.text));
                     }
                 } else if let Ok(chat) = parse_message_data::<ChatMessage>(&msg.data) {
+                    Self::note_challenge_dialog(&[chat.text.as_str()]);
                     // Single chat message (common for writeToChat)
                     // Also check for license entries in single-message responses
                     let single = [chat.clone()];
@@ -690,16 +1058,30 @@ impl CoflWebSocket {
 
     /// Send a message to the COFL WebSocket
     pub async fn send_message(&self, message: &str) -> Result<()> {
-        if let Some(payload) = extract_upload_inventory_payload(message) {
-            info!("[Inventory] uploadInventory payload: {}", payload);
-            info!("[Inventory] uploadInventory ws message: {}", message);
+        // Full inventory payloads are ~50 KB each; only dump them at debug level
+        // (RUST_LOG=debug). The JSON re-parse is skipped entirely otherwise.
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            if let Some(payload) = extract_upload_inventory_payload(message) {
+                debug!("[Inventory] uploadInventory payload: {}", payload);
+                debug!("[Inventory] uploadInventory ws message: {}", message);
+            }
         }
-        let mut write = self.write.lock().await;
-        write
-            .send(Message::Text(message.to_string()))
-            .await
-            .context("Failed to send message to WebSocket")?;
-        info!("[COFL ->] {}", message);
+        // The write lock is released before logging.
+        send_bounded(
+            &self.write,
+            Message::Text(message.to_string()),
+            SEND_TIMEOUT,
+        )
+        .await?;
+        if message.len() > LOG_PREVIEW_CHARS && !tracing::enabled!(tracing::Level::DEBUG) {
+            info!(
+                "[COFL ->] {}… ({} bytes, full text at RUST_LOG=debug)",
+                log_preview(message),
+                message.len()
+            );
+        } else {
+            info!("[COFL ->] {}", message);
+        }
         debug!("Sent WS message ({} bytes)", message.len());
         Ok(())
     }
@@ -920,6 +1302,17 @@ fn extract_license_tier(text: &str) -> String {
     LICENSE_TIER_NONE.to_string()
 }
 
+/// Longest outgoing message logged in full at info level.
+pub(crate) const LOG_PREVIEW_CHARS: usize = 300;
+
+/// First `LOG_PREVIEW_CHARS` characters of `s`, cut on a char boundary.
+pub(crate) fn log_preview(s: &str) -> &str {
+    match s.char_indices().nth(LOG_PREVIEW_CHARS) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
 fn extract_upload_inventory_payload(message: &str) -> Option<String> {
     if !message.contains("\"uploadInventory\"") {
         return None;
@@ -960,8 +1353,138 @@ pub fn normalize_flip_value(mut value: serde_json::Value) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_connection_that_lasted_retries_fast_after_a_drop() {
+        use super::first_retry_delay_ms;
+        use std::time::Duration;
+        let d = first_retry_delay_ms(Duration::from_secs(600), 0.5);
+        assert!((600..=1_400).contains(&d), "{d}");
+        assert_eq!(first_retry_delay_ms(Duration::from_secs(600), 0.0), 600);
+        // Dropped right after connecting: the old 5 s, no storm.
+        assert_eq!(first_retry_delay_ms(Duration::from_secs(3), 0.5), 5_000);
+    }
+
     use super::*;
     use crate::types::Flip;
+
+    const ENTRY: &str = "wss://sky.coflnet.com/modsocket?player=x&SId=y";
+    const US: &str = "wss://sky-us.coflnet.com/modsocket";
+
+    fn mins(n: u64) -> std::time::Duration {
+        std::time::Duration::from_secs(n * 60)
+    }
+
+    #[test]
+    fn redirect_target_is_read_from_the_connect_command_only() {
+        assert_eq!(
+            cofl_connect_target(&format!("/cofl connect {US}")),
+            Some(US)
+        );
+        assert_eq!(cofl_connect_target("/cofl connect"), None);
+        assert_eq!(cofl_connect_target("/cofl ping a 1"), None);
+        assert_eq!(cofl_connect_target("/tip x connect"), None);
+    }
+
+    #[test]
+    fn redirect_keeps_the_query_and_is_followed_once() {
+        let now = std::time::Instant::now();
+        let mut route = RegionRoute::new(ENTRY.to_string(), now);
+        assert!(route.redirect(US, now));
+        assert_eq!(
+            route.current_url,
+            "wss://sky-us.coflnet.com/modsocket?player=x&SId=y"
+        );
+        // Already set to that host.
+        assert!(!route.redirect(US, now));
+    }
+
+    #[test]
+    fn unreachable_region_falls_back_and_gets_one_more_try() {
+        let now = std::time::Instant::now();
+        let mut route = RegionRoute::new(ENTRY.to_string(), now);
+        assert!(route.redirect(US, now));
+        assert!(!route.note_failure(false, now));
+        assert!(!route.note_failure(false, now));
+        assert!(route.note_failure(false, now));
+        assert_eq!(route.current_url, ENTRY);
+        // The entry host redirects again: one try, then left alone.
+        assert!(route.redirect(US, now));
+        assert!(route.note_failure(false, now));
+        assert_eq!(route.current_url, ENTRY);
+        assert!(!route.redirect(US, now + mins(29)));
+        assert!(route.redirect(US, now + mins(31)));
+    }
+
+    #[test]
+    fn refusing_region_falls_back_at_once_without_a_loop() {
+        let now = std::time::Instant::now();
+        let mut route = RegionRoute::new(ENTRY.to_string(), now);
+        assert!(route.redirect(US, now));
+        assert!(route.note_failure(true, now));
+        assert_eq!(route.current_url, ENTRY);
+        assert!(!route.accepts(US, now));
+        // Failures on the entry host itself never move the socket.
+        for _ in 0..10 {
+            assert!(!route.note_failure(true, now));
+        }
+        assert_eq!(route.current_url, ENTRY);
+    }
+
+    #[test]
+    fn region_that_sends_us_back_is_not_followed_again() {
+        let now = std::time::Instant::now();
+        let mut route = RegionRoute::new(ENTRY.to_string(), now);
+        assert!(route.redirect(US, now));
+        assert!(route.redirect("sky.coflnet.com/modsocket", now));
+        assert_eq!(route.current_url, ENTRY);
+        assert!(!route.redirect(US, now));
+        // After a long stay a move is a normal move.
+        let mut route = RegionRoute::new(ENTRY.to_string(), now);
+        assert!(route.redirect(US, now));
+        assert!(route.redirect("sky.coflnet.com/modsocket", now + mins(60)));
+        assert!(route.redirect(US, now + mins(61)));
+    }
+
+    #[test]
+    fn a_good_connection_clears_region_failures() {
+        let now = std::time::Instant::now();
+        let mut route = RegionRoute::new(ENTRY.to_string(), now);
+        assert!(route.redirect(US, now));
+        assert!(!route.note_failure(false, now));
+        assert!(!route.note_failure(false, now));
+        route.note_good();
+        assert!(!route.note_failure(false, now));
+        assert!(!route.note_failure(false, now));
+    }
+
+    #[test]
+    fn reconnect_waits_grow_and_are_capped() {
+        let waits: Vec<u64> = (1..=8).map(retry_backoff_secs).collect();
+        assert_eq!(waits, [3, 6, 12, 24, 48, 60, 60, 60]);
+        assert_eq!(ping_after(0), PING_AFTER_SILENCE);
+        assert_eq!(ping_after(9), PING_AFTER_SILENCE * 8);
+    }
+
+    #[test]
+    fn own_auction_is_recognised_by_seller_uuid_only() {
+        let dashed = "ABCDEF01-2345-6789-abcd-ef0123456789";
+        let plain = "abcdef0123456789abcdef0123456789";
+        let flip = serde_json::json!({ "id": "a", "itemName": "Bal", "seller": plain });
+        assert!(is_own_auction(&flip, Some(dashed)));
+        assert!(!is_own_auction(
+            &flip,
+            Some("00000000000000000000000000000000")
+        ));
+        // Unknown on either side: buy as before.
+        assert!(!is_own_auction(&flip, None));
+        assert!(!is_own_auction(&flip, Some("")));
+        assert!(!is_own_auction(
+            &serde_json::json!({ "id": "a" }),
+            Some(plain)
+        ));
+        let nested = serde_json::json!({ "id": "a", "auction": { "auctioneerId": plain } });
+        assert!(is_own_auction(&nested, Some(plain)));
+    }
 
     #[test]
     fn test_is_cofl_url_classifies_finder_vs_cofl() {
@@ -1168,6 +1691,20 @@ mod tests {
 
     fn handle_message_for_test(text: &str, tx: &mpsc::UnboundedSender<CoflEvent>) {
         CoflWebSocket::handle_message(text, tx).expect("message parses");
+    }
+
+    #[test]
+    fn log_preview_keeps_short_messages_whole() {
+        assert_eq!(log_preview("{\"type\":\"set\"}"), "{\"type\":\"set\"}");
+    }
+
+    #[test]
+    fn log_preview_cuts_long_messages_on_a_char_boundary() {
+        // Multi-byte chars (✪ is 3 bytes, § is 2) must never be split.
+        let long = "✪§a".repeat(LOG_PREVIEW_CHARS);
+        let cut = log_preview(&long);
+        assert_eq!(cut.chars().count(), LOG_PREVIEW_CHARS);
+        assert!(long.starts_with(cut));
     }
 
     #[test]

@@ -236,11 +236,29 @@ pub struct Config {
     #[serde(default = "default_bazaar_order_check_interval_seconds")]
     pub bazaar_order_check_interval_seconds: u64,
 
+    /// Legacy: 0 turns every age-based cancel and relist off. Any other value
+    /// is no longer used for timing; buy orders use
+    /// `bazaar_buy_order_max_minutes`, sell offers `bazaar_sell_relist_minutes`.
     #[serde(
         default = "default_bazaar_order_cancel_minutes_per_million",
         alias = "bazaar_order_cancel_minutes"
     )]
     pub bazaar_order_cancel_minutes_per_million: u64,
+
+    /// Cancel an unfilled bazaar buy order after this many minutes (at least
+    /// 5). Being outbid is no reason to cancel, and a partly filled order is
+    /// collected and the rest kept open until this age. 0 = never.
+    #[serde(default = "default_bazaar_buy_order_max_minutes")]
+    pub bazaar_buy_order_max_minutes: u64,
+
+    /// A sell offer is cancelled and put back lower only when it is at least
+    /// this many minutes old and the market moved: someone offers lower
+    /// (relist one tick under them) or Coflnet recommends ≥ 0.5% less. Never
+    /// under break-even after tax while the lot is under 2 h old (then at most
+    /// 5% under cost), at most 3 such relists per lot, then only the 2 h stale
+    /// rule. 0 = only the 2 h stale rule.
+    #[serde(default = "default_bazaar_sell_relist_minutes")]
+    pub bazaar_sell_relist_minutes: u64,
 
     /// Bazaar sell tax rate as a percentage (e.g. 1.25 = 1.25%).
     /// Hypixel applies 1.25% by default. The Bazaar Flipper perk from the
@@ -252,6 +270,108 @@ pub struct Config {
     // ═══════════════════ Auction / inventory / runtime ═════════════
     #[serde(default = "default_auction_duration_hours")]
     pub auction_duration_hours: u64,
+
+    /// List items whose first sale was at most `new_item_max_age_days` ago at
+    /// `new_item_lbin_undercut_percent` under the current lowest BIN instead
+    /// of Coflnet's (median-based) price. New items lose value fast as players
+    /// unlock them, so the median runs ahead of what sells. Never below the
+    /// buy price plus AH fees; levelled pets and starred items keep Coflnet's
+    /// price, since their lowest BIN is usually a cheaper variant.
+    #[serde(default = "default_true")]
+    pub new_item_lbin_relist: bool,
+    #[serde(default = "default_new_item_max_age_days")]
+    pub new_item_max_age_days: u64,
+    #[serde(default = "default_new_item_lbin_undercut_percent")]
+    pub new_item_lbin_undercut_percent: f64,
+
+    /// Before listing, look up the cheapest comparable BIN (same tag,
+    /// rarity, stars, pet level) on Coflnet's public API and list at
+    /// max(Coflnet's price, that BIN − 1%), at most 10% above Coflnet's
+    /// price. Only ever raises Coflnet's price; a failed lookup keeps it.
+    #[serde(default = "default_true")]
+    pub comparable_lbin_pricing: bool,
+
+    /// Before listing, also look at the last 72 hours of sales of the same
+    /// item on Coflnet's public API and list 2% under their median when that is
+    /// 7% or more above Coflnet's price, at most 20%. Dyes Coflnet prices over 1.1x the
+    /// median are listed 2% under it. Off from 100M up; a failed lookup
+    /// changes nothing.
+    #[serde(default = "default_true")]
+    pub sold_median_pricing: bool,
+
+    /// When the AH is full and a fresh flip with at least this estimated
+    /// profit waits in the inventory, cancel the worst active listing
+    /// (relisted twice, at the loss floor, or a slow category unsold 12 h)
+    /// and list the flip instead. At most one swap per 5 minutes, never in
+    /// the AH flip window. 0 turns it off.
+    #[serde(default = "default_ah_slot_swap_flip_profit")]
+    pub ah_slot_swap_flip_profit: u64,
+
+    /// After each login (rest break or night), tidy the bazaar before AH
+    /// flips start: collect filled orders, cancel undercut sell offers and
+    /// outbid buy orders, re-offer the inventory's bazaar items at the top of
+    /// the book and instasell the rest. Only with bazaar flips enabled.
+    #[serde(default = "default_true")]
+    pub startup_bazaar_cleanup: bool,
+    /// AH flips with at least this expected profit are still bought during
+    /// that cleanup (which then carries on).
+    #[serde(default = "default_startup_cleanup_huge_flip_profit")]
+    pub startup_cleanup_huge_flip_profit: u64,
+    /// Use Hypixel's "Sell Inventory Now" for bazaar leftovers: in the login
+    /// cleanup (items without a free order slot) and whenever more than
+    /// `bazaar_max_inventory_stacks` inventory slots hold bazaar items. Off by default: that button sells
+    /// EVERY bazaar-sellable item in the inventory, not only the leftovers, and at whatever price it
+    /// gets.
+    #[serde(default)]
+    pub bazaar_instasell_leftovers: bool,
+
+    /// Inventory slots of bazaar items at which the bot stops placing BUY
+    /// orders and lists the stacks it holds after 2 minutes instead of 10. 0 = no cap.
+    #[serde(default = "default_bazaar_max_inventory_stacks")]
+    pub bazaar_max_inventory_stacks: usize,
+
+    /// Bazaar BUY gates, checked against live bazaar prices before a Coflnet
+    /// buy recommendation is placed (see src/bazaar_gates.rs). Net margin after tax of
+    /// (lowest offer − 0.1) over the buy price, in percent: below the minimum
+    /// is too thin, above the maximum looks manipulated.
+    #[serde(default = "default_bz_min_margin")]
+    pub bazaar_buy_min_margin_percent: f64,
+    #[serde(default = "default_bz_max_margin")]
+    pub bazaar_buy_max_margin_percent: f64,
+    /// Minimum coins per hour the item's slower book side turns over.
+    #[serde(default = "default_bz_min_turnover")]
+    pub bazaar_buy_min_turnover_per_hour: u64,
+    /// Skip when the mid price is more than this % above its 24 h median.
+    #[serde(default = "default_bz_max_spike")]
+    pub bazaar_buy_max_spike_percent: f64,
+    /// Buy-order size as % of the item's hourly instasell volume (at least
+    /// Coflnet's amount), capped by `bazaar_buy_max_order_value` and 2 stacks.
+    #[serde(default = "default_bz_volume_share")]
+    pub bazaar_buy_volume_share_percent: f64,
+    #[serde(default = "default_bz_max_order_value")]
+    pub bazaar_buy_max_order_value: u64,
+    /// Product ids (REFINED_TUNGSTEN) or item names never bought. Attribute
+    /// shards and essences are always skipped.
+    #[serde(default = "frikadellen_default_bz_skip_items")]
+    pub bazaar_buy_skip_items: Vec<String>,
+    /// Product ids or item names sold at the market price whatever they cost:
+    /// no break-even hold and no 5% loss limit. For lots you have given up on.
+    #[serde(default)]
+    pub bazaar_sell_at_market_items: Vec<String>,
+    /// Product ids or item names never offered on the bazaar (worthless
+    /// leftovers that would only take an order slot). They stay in the inventory.
+    #[serde(default)]
+    pub bazaar_never_sell_items: Vec<String>,
+    /// Smallest expected profit of one buy order after tax: its final value
+    /// times the lower of the net margin now and the 24 h median margin.
+    /// Unknown without live market data; then the order is placed. 0 = off.
+    #[serde(default = "default_bz_min_order_profit")]
+    pub bazaar_min_order_profit: u64,
+    /// The bot's own bazaar picks (src/bazaar_picker.rs): "log" = only log
+    /// what it would order and how that would have gone, "off" = nothing.
+    /// "on" is refused for now and logs only.
+    #[serde(default = "default_bz_own_picks")]
+    pub bazaar_own_picks: String,
 
     /// Only claim auctions this account listed itself. On a co-op profile the
     /// "Manage Auctions" GUI also lists what your co-op members put up, and
@@ -343,6 +463,13 @@ pub struct Config {
     // ═══════════════════════ Web control panel ═════════════════════════════
     #[serde(default = "default_web_gui_port")]
     pub web_gui_port: u16,
+
+    /// Address the web control panel listens on. `0.0.0.0` (the default) makes
+    /// it reachable from other machines, which is what a VPS setup needs. Set
+    /// `127.0.0.1` to only allow this machine (reach a VPS through an SSH
+    /// tunnel instead: `ssh -L 8080:127.0.0.1:8080 user@vps`).
+    #[serde(default = "default_web_gui_bind")]
+    pub web_gui_bind: String,
 
     /// Password required to open the web control panel. A strong random one is
     /// generated the first time this file is written, so a panel is never
@@ -502,7 +629,7 @@ pub struct Config {
     pub stealth_max_break_minutes: u64,
 
     /// Online time one day is allowed before the macro logs off for the night,
-    /// in minutes; the real allowance is redrawn ±25% every day so no two days
+    /// in minutes; the real allowance is redrawn ±9% every day (10-12 h for 660) so no two days
     /// match. 0 = no daily cap, only the spans above apply. Default: 600.
     #[serde(default = "default_stealth_daily_online_minutes")]
     pub stealth_daily_online_minutes: u64,
@@ -529,6 +656,10 @@ fn default_backend_url() -> String {
 
 fn default_web_gui_port() -> u16 {
     8080
+}
+
+fn default_web_gui_bind() -> String {
+    "0.0.0.0".to_string()
 }
 
 /// Generate a random panel password.
@@ -589,6 +720,14 @@ fn default_bazaar_order_cancel_minutes_per_million() -> u64 {
     1
 }
 
+fn default_bazaar_buy_order_max_minutes() -> u64 {
+    30
+}
+
+fn default_bazaar_sell_relist_minutes() -> u64 {
+    30
+}
+
 fn default_bazaar_tax_rate() -> f64 {
     1.25
 }
@@ -598,7 +737,59 @@ fn default_auction_listing_delay_ms() -> u64 {
 }
 
 fn default_auction_duration_hours() -> u64 {
-    24
+    // 48 h: the 2-day duration fee is ~850 coins more than 24 h, a re-listing
+    // after an expiry costs a new 1–2.5% fee.
+    48
+}
+
+fn default_ah_slot_swap_flip_profit() -> u64 {
+    5_000_000
+}
+
+fn default_new_item_max_age_days() -> u64 {
+    30
+}
+
+fn default_new_item_lbin_undercut_percent() -> f64 {
+    5.0
+}
+
+fn default_bz_min_margin() -> f64 {
+    2.0
+}
+fn default_bz_max_margin() -> f64 {
+    40.0
+}
+fn default_bz_min_turnover() -> u64 {
+    20_000_000
+}
+fn default_bz_max_spike() -> f64 {
+    10.0
+}
+fn default_bz_volume_share() -> f64 {
+    5.0
+}
+fn default_bz_max_order_value() -> u64 {
+    15_000_000
+}
+fn default_bz_min_order_profit() -> u64 {
+    250_000
+}
+fn default_bz_own_picks() -> String {
+    "log".to_string()
+}
+fn frikadellen_default_bz_skip_items() -> Vec<String> {
+    crate::bazaar_gates::default_skip_items()
+}
+
+fn default_bazaar_max_inventory_stacks() -> usize {
+    6
+}
+
+fn default_startup_cleanup_huge_flip_profit() -> u64 {
+    // 0 = AH flips are never held for the login cleanup (holding them loses
+    // flips; the cleanup's clicks give way to buys anyway).
+    0
 }
 
 fn default_max_items_in_inventory() -> u64 {
@@ -679,9 +870,32 @@ impl Default for Config {
             bazaar_order_check_interval_seconds: default_bazaar_order_check_interval_seconds(),
             bazaar_order_cancel_minutes_per_million:
                 default_bazaar_order_cancel_minutes_per_million(),
+            bazaar_buy_order_max_minutes: default_bazaar_buy_order_max_minutes(),
+            bazaar_sell_relist_minutes: default_bazaar_sell_relist_minutes(),
             bazaar_tax_rate: default_bazaar_tax_rate(),
             // Auction / inventory / runtime
             auction_duration_hours: default_auction_duration_hours(),
+            new_item_lbin_relist: true,
+            new_item_max_age_days: default_new_item_max_age_days(),
+            new_item_lbin_undercut_percent: default_new_item_lbin_undercut_percent(),
+            comparable_lbin_pricing: true,
+            sold_median_pricing: true,
+            ah_slot_swap_flip_profit: default_ah_slot_swap_flip_profit(),
+            startup_bazaar_cleanup: true,
+            startup_cleanup_huge_flip_profit: default_startup_cleanup_huge_flip_profit(),
+            bazaar_instasell_leftovers: false,
+            bazaar_max_inventory_stacks: default_bazaar_max_inventory_stacks(),
+            bazaar_buy_min_margin_percent: default_bz_min_margin(),
+            bazaar_buy_max_margin_percent: default_bz_max_margin(),
+            bazaar_buy_min_turnover_per_hour: default_bz_min_turnover(),
+            bazaar_buy_max_spike_percent: default_bz_max_spike(),
+            bazaar_buy_volume_share_percent: default_bz_volume_share(),
+            bazaar_buy_max_order_value: default_bz_max_order_value(),
+            bazaar_buy_skip_items: frikadellen_default_bz_skip_items(),
+            bazaar_sell_at_market_items: Vec::new(),
+            bazaar_never_sell_items: Vec::new(),
+            bazaar_min_order_profit: default_bz_min_order_profit(),
+            bazaar_own_picks: default_bz_own_picks(),
             only_claim_own_auctions: false,
             max_items_in_inventory: default_max_items_in_inventory(),
             auto_cookie: 0,
@@ -696,6 +910,7 @@ impl Default for Config {
             account_proxies: HashMap::new(),
             // Web control panel
             web_gui_port: default_web_gui_port(),
+            web_gui_bind: default_web_gui_bind(),
             web_gui_password: None,
             web_tls_cert_path: None,
             web_tls_key_path: None,
@@ -1247,6 +1462,18 @@ mod tests {
     }
 
     #[test]
+    fn web_gui_bind_defaults_to_all_interfaces_and_can_be_restricted() {
+        // Old configs have no web_gui_bind and must keep listening everywhere,
+        // otherwise VPS users would suddenly lose their panel.
+        let config: Config = toml::from_str("").expect("empty config should parse");
+        assert_eq!(config.web_gui_bind, "0.0.0.0");
+
+        let config: Config =
+            toml::from_str(r#"web_gui_bind = "127.0.0.1""#).expect("config should parse");
+        assert_eq!(config.web_gui_bind, "127.0.0.1");
+    }
+
+    #[test]
     fn tls_paths_survive_a_config_round_trip() {
         // The loader re-saves on every load, so a field that serializes wrong is
         // a field the user loses on the next start.
@@ -1479,6 +1706,17 @@ proxy_credentials = "myuser:mypassword"
             toml.lines().any(|l| l.trim() == "bed_skip = false"),
             "bed_skip should appear in default config"
         );
+    }
+
+    #[test]
+    fn bazaar_pick_and_profit_keys_have_defaults() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.bazaar_min_order_profit, 250_000);
+        assert_eq!(config.bazaar_own_picks, "log");
+        let config: Config =
+            toml::from_str("bazaar_min_order_profit = 0\nbazaar_own_picks = \"off\"").unwrap();
+        assert_eq!(config.bazaar_min_order_profit, 0);
+        assert_eq!(config.bazaar_own_picks, "off");
     }
 
     #[test]

@@ -1,8 +1,47 @@
 use super::types::Config;
-use anyhow::{Context, Result};
+use crate::utils::write_atomic;
+use anyhow::{bail, Context, Result};
+use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
+use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
+
+/// One lock for every read and write of config.toml in this process. Reentrant,
+/// so a caller holding [`ConfigLoader::exclusive`] can still call `load`/`save`.
+static CONFIG_LOCK: ReentrantMutex<()> = parking_lot::const_reentrant_mutex(());
+
+/// Reads the field names (aliases included) serde knows for a struct, without
+/// needing any data: the derived code hands them to `deserialize_struct`.
+struct FieldNames<'a>(&'a mut &'static [&'static str]);
+
+impl<'de> serde::Deserializer<'de> for FieldNames<'_> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        _visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("field names only"))
+    }
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        fields: &'static [&'static str],
+        _visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        *self.0 = fields;
+        Err(serde::de::Error::custom("field names only"))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map enum identifier ignored_any
+    }
+}
 
 pub struct ConfigLoader {
     config_path: PathBuf,
@@ -35,7 +74,15 @@ impl ConfigLoader {
         exe_dir.join("config.toml")
     }
 
+    /// Keep every other reader and writer of config.toml out until the guard is
+    /// dropped. Hold it across a load-change-save so no other change is lost.
+    /// Never hold it across an `.await`.
+    pub fn exclusive(&self) -> ReentrantMutexGuard<'static, ()> {
+        CONFIG_LOCK.lock()
+    }
+
     pub fn load(&self) -> Result<Config> {
+        let _guard = self.exclusive();
         if !self.config_path.exists() {
             info!(
                 "Config file not found, creating default config at {:?}",
@@ -51,8 +98,17 @@ impl ConfigLoader {
 
         let contents =
             fs::read_to_string(&self.config_path).context("Failed to read config file")?;
+        // An empty file parses as "every setting at its default", and the save
+        // below would make that permanent. It is a damaged file, not a config.
+        if contents.trim().is_empty() {
+            bail!(
+                "{} is empty: restore it from a backup, or delete it to start with a new one",
+                self.config_path.display()
+            );
+        }
 
         let mut config = Self::parse_config(&contents)?;
+        Self::warn_unknown_settings(&contents);
         config.normalize_do_not_relist_ids();
         // Undo the region pinning older builds wrote here. COFL redirects to the
         // nearest modsocket on its own, so the neutral host is correct for
@@ -83,9 +139,10 @@ impl ConfigLoader {
             println!("{notice}");
         }
 
-        // Re-save after every load so that newly added config fields
-        // appear in the file with their default values (matches TypeScript
-        // initConfigHelper: "add new default values to existing config").
+        // Save after a load so that newly added config fields appear in the file
+        // with their default values (matches TypeScript initConfigHelper: "add
+        // new default values to existing config"). `save` leaves the file alone
+        // when it already holds exactly these settings.
         self.save(&config)?;
 
         info!("Loaded configuration from {:?}", self.config_path);
@@ -110,7 +167,8 @@ impl ConfigLoader {
     /// A failure here is logged and ignored, because refusing to start the bot
     /// over an un-writable backup would be a worse outcome than no backup.
     fn backup_before_migration(&self, contents: &str, generated_password: bool) {
-        let has_removed_keys = Self::REMOVED_KEYS.iter().any(|k| contents.contains(k));
+        let has_removed_keys = toml::from_str::<toml::Table>(contents)
+            .is_ok_and(|table| Self::REMOVED_KEYS.iter().any(|k| table.contains_key(*k)));
         if !generated_password && !has_removed_keys {
             return;
         }
@@ -206,15 +264,103 @@ impl ConfigLoader {
             .context("Failed to deserialize config file")
     }
 
+    /// Top-level settings in `contents` that this build does not know: a typo,
+    /// or a setting of a newer version. Deliberately removed settings don't count.
+    fn unknown_settings(contents: &str) -> toml::Table {
+        let mut known: &'static [&'static str] = &[];
+        // Always an error: it stops once it has the names.
+        let _ = Config::deserialize(FieldNames(&mut known));
+        toml::from_str::<toml::Table>(contents)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(key, _)| {
+                !known.contains(&key.as_str()) && !Self::REMOVED_KEYS.contains(&key.as_str())
+            })
+            .collect()
+    }
+
+    /// Name each unknown setting in the log, once per process (the panel loads
+    /// the config on every visit). Names only: a value could be a secret.
+    fn warn_unknown_settings(contents: &str) {
+        static WARNED: parking_lot::Mutex<BTreeSet<String>> =
+            parking_lot::const_mutex(BTreeSet::new());
+        let new: Vec<String> = {
+            let mut warned = WARNED.lock();
+            Self::unknown_settings(contents)
+                .into_iter()
+                .map(|(key, _)| key)
+                .filter(|key| warned.insert(key.clone()))
+                .collect()
+        };
+        for key in new {
+            warn!(
+                "[Config] config.toml: unknown setting \"{}\" has no effect in this version (a typo, or from a newer version). It stays in the file",
+                key
+            );
+        }
+    }
+
+    /// The text to write for `config`: its settings plus the unknown ones in
+    /// `current`, the file as it is now.
+    fn render(config: &Config, current: &str) -> Result<String> {
+        let known = toml::to_string_pretty(config).context("Failed to serialize config")?;
+        let unknown = Self::unknown_settings(current);
+        if unknown.is_empty() {
+            return Ok(known);
+        }
+        // Plain values must come before the first [table] header, tables last.
+        let (tables, values): (toml::Table, toml::Table) =
+            unknown.into_iter().partition(|(_, value)| match value {
+                toml::Value::Table(_) => true,
+                toml::Value::Array(items) => {
+                    !items.is_empty() && items.iter().all(|item| item.is_table())
+                }
+                _ => false,
+            });
+        let text = format!(
+            "{}{}\n{}",
+            toml::to_string_pretty(&values).context("Failed to serialize unknown settings")?,
+            known,
+            toml::to_string_pretty(&tables).context("Failed to serialize unknown settings")?,
+        );
+        // Never write a file the next start can't read.
+        match Self::parse_config(&text) {
+            Ok(_) => Ok(text),
+            Err(e) => {
+                warn!("[Config] Could not keep the unknown settings: {:#}", e);
+                Ok(known)
+            }
+        }
+    }
+
+    /// True when both texts hold the same settings; layout and comments may differ.
+    fn same_settings(a: &str, b: &str) -> bool {
+        match (
+            toml::from_str::<toml::Table>(a),
+            toml::from_str::<toml::Table>(b),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// Write `config` to config.toml, unless the file already holds exactly these
+    /// settings.
     pub fn save(&self, config: &Config) -> Result<()> {
+        let _guard = self.exclusive();
         // Ensure parent directory exists
         if let Some(parent) = self.config_path.parent() {
             fs::create_dir_all(parent).context("Failed to create config directory")?;
         }
 
-        let toml_string = toml::to_string_pretty(config).context("Failed to serialize config")?;
+        let current = fs::read_to_string(&self.config_path).unwrap_or_default();
+        let toml_string = Self::render(config, &current)?;
+        if Self::same_settings(&current, &toml_string) {
+            return Ok(());
+        }
 
-        fs::write(&self.config_path, toml_string).context("Failed to write config file")?;
+        write_atomic(&self.config_path, toml_string.as_bytes(), true)
+            .context("Failed to write config file")?;
 
         info!("Saved configuration to {:?}", self.config_path);
         Ok(())
@@ -224,6 +370,7 @@ impl ConfigLoader {
     where
         F: FnMut(&mut Config),
     {
+        let _guard = self.exclusive();
         let mut config = self.load()?;
         updater(&mut config);
         self.save(&config)?;
@@ -482,6 +629,88 @@ mod tests {
             written.contains("my-own-password"),
             "on-disk password should be untouched"
         );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn known_settings_include_every_field_and_alias() {
+        let config = ConfigLoader::parse_config("web_gui_password = \"x\"").unwrap();
+        let mut text = toml::to_string_pretty(&config).unwrap();
+        // Old names, a removed setting, and the maps that are only written when
+        // they hold something.
+        text = format!(
+            "fastbuy = true\nbedskip = true\nfreemoney = true\n\
+             bazaar_order_cancel_minutes = 5\nweb_https = true\n{text}\n\
+             [sessions]\n[account_proxies]\n"
+        );
+        let unknown = ConfigLoader::unknown_settings(&text);
+        assert!(unknown.is_empty(), "got {unknown:?}");
+    }
+
+    #[test]
+    fn unknown_settings_survive_a_save() {
+        let (loader, path) = temp_loader("unknown");
+        std::fs::write(
+            &path,
+            "web_gui_password = \"pw\"\nfuture_limit = 7\nfastbuy = true\n\n[future_table]\na = 1\n",
+        )
+        .expect("write config");
+        let config = loader.load().expect("config should load");
+        assert!(config.skip_enabled());
+        loader
+            .update_property(|c| c.auto_cookie = 48)
+            .expect("update");
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        let table: toml::Table = toml::from_str(&written).expect("still valid TOML");
+        assert_eq!(table["future_limit"].as_integer(), Some(7));
+        assert_eq!(table["future_table"]["a"].as_integer(), Some(1));
+        assert_eq!(table["auto_cookie"].as_integer(), Some(48));
+        assert!(!table.contains_key("fastbuy"), "old names are replaced");
+        assert_eq!(loader.load().expect("reload").auto_cookie, 48);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn an_unchanged_config_is_not_rewritten() {
+        let (loader, path) = temp_loader("unchanged");
+        std::fs::write(&path, "web_gui_password = \"pw\"\n").expect("write config");
+        loader.load().expect("first load adds the defaults");
+        // A comment shows whether the file was written again.
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.insert_str(0, "# my note\n");
+        std::fs::write(&path, &text).unwrap();
+        let config = loader.load().expect("second load");
+        loader.save(&config).expect("save without changes");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn an_empty_config_is_refused_and_left_alone() {
+        let (loader, path) = temp_loader("empty");
+        std::fs::write(&path, "\n").expect("write config");
+        assert!(loader.load().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "\n");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn parallel_changes_are_all_kept() {
+        let (loader, path) = temp_loader("parallel");
+        std::fs::write(&path, "web_gui_password = \"pw\"\nauto_cookie = 0\n").expect("write");
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..5 {
+                        loader
+                            .update_property(|c| c.auto_cookie += 1)
+                            .expect("update");
+                    }
+                });
+            }
+        });
+        assert_eq!(loader.load().unwrap().auto_cookie, 20);
         cleanup(&path);
     }
 

@@ -15,8 +15,15 @@
 //! - fewer than [`MAX_PER_WINDOW`] attempts fall in the last [`WINDOW`].
 //!
 //! A session that stays up for [`STABLE_AFTER`] ends the streak.
+//!
+//! On top of that, a reconnect inside the same process (the connection dropped
+//! or the server kicked the bot) waits a random [`RECONNECT_DELAY_SECS`]: a
+//! player whose game dropped does not relog 5 s later every time. The first
+//! login of a process (a fresh start, or the end of a planned rest break,
+//! which restarts the process) does not get this extra wait.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +38,23 @@ pub const STABLE_AFTER: Duration = Duration::from_secs(300);
 pub const WINDOW: Duration = Duration::from_secs(600);
 /// At most this many attempts in any [`WINDOW`].
 pub const MAX_PER_WINDOW: usize = 6;
+/// Random wait before an in-process reconnect after a disconnect, in seconds.
+pub const RECONNECT_DELAY_SECS: (u64, u64) = (10, 40);
+
+/// Set once this process has made a login attempt: every later attempt is a
+/// reconnect after a disconnect.
+static ATTEMPTED_THIS_PROCESS: AtomicBool = AtomicBool::new(false);
+
+/// The wait before a login: the backoff/window wait, and for a reconnect inside
+/// the same process at least `reconnect_delay` as well. The longer one wins, so
+/// a crash loop keeps its growing backoff.
+pub fn login_wait(paced: Duration, reconnect: bool, reconnect_delay: Duration) -> Duration {
+    if reconnect {
+        paced.max(reconnect_delay)
+    } else {
+        paced
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LoginHistory {
@@ -116,7 +140,7 @@ fn load() -> LoginHistory {
 fn save(history: &LoginHistory) {
     match serde_json::to_string(history) {
         Ok(json) => {
-            if let Err(e) = std::fs::write(history_path(), json) {
+            if let Err(e) = crate::utils::write_atomic(&history_path(), json.as_bytes(), false) {
                 tracing::warn!("[LoginPacing] Could not write login history: {e}");
             }
         }
@@ -124,13 +148,21 @@ fn save(history: &LoginHistory) {
     }
 }
 
-/// How long to wait before logging in now.
+/// How long to wait before logging in now. Called right after a disconnect
+/// for a reconnect, so a reconnect waits 10-40 s from the disconnect.
 pub fn wait_before_login() -> Duration {
-    load().wait_before_login(unix_now(), rand::random::<f64>())
+    use rand::Rng;
+    let paced = load().wait_before_login(unix_now(), rand::random::<f64>());
+    let reconnect = ATTEMPTED_THIS_PROCESS.load(Ordering::Relaxed);
+    let delay = Duration::from_secs(
+        rand::rng().random_range(RECONNECT_DELAY_SECS.0..=RECONNECT_DELAY_SECS.1),
+    );
+    login_wait(paced, reconnect, delay)
 }
 
 /// Record that a login is starting now.
 pub fn record_attempt() {
+    ATTEMPTED_THIS_PROCESS.store(true, Ordering::Relaxed);
     let mut history = load();
     history.record_attempt(unix_now());
     save(&history);
@@ -211,6 +243,25 @@ mod tests {
         history.record_attempt(1_000);
         let wait = history.wait_before_login(1_000, 1.0);
         assert_eq!(wait, Duration::from_millis(12_500));
+    }
+
+    #[test]
+    fn only_a_reconnect_gets_the_extra_wait() {
+        let delay = Duration::from_secs(95);
+        // First login of a process (fresh start or rest-break end): as paced.
+        assert_eq!(login_wait(Duration::ZERO, false, delay), Duration::ZERO);
+        assert_eq!(
+            login_wait(Duration::from_secs(10), false, delay),
+            Duration::from_secs(10)
+        );
+        // Reconnect after a disconnect: at least the random delay...
+        assert_eq!(login_wait(Duration::from_secs(5), true, delay), delay);
+        // ...and a longer backoff of repeated failures still wins.
+        assert_eq!(
+            login_wait(Duration::from_secs(300), true, delay),
+            Duration::from_secs(300)
+        );
+        assert!(RECONNECT_DELAY_SECS.0 == 10 && RECONNECT_DELAY_SECS.1 == 40);
     }
 
     #[test]
