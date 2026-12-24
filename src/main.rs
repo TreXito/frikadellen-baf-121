@@ -2392,6 +2392,10 @@ async fn main() -> Result<()> {
     let mut bot_client = BotClient::new();
     bot_client.set_auto_cookie_hours(config.auto_cookie);
     bot_client.bedtiming = config.bedtiming_enabled();
+    // Ping-adaptive bed timing is an operator opt-in in config.toml (and the
+    // web panel). A backend control command may still override it live.
+    frikadellen_baf::hypixel_ping::ADAPTIVE_BED_TIMING
+        .store(config.adaptive_bed_timing_enabled(), Ordering::Relaxed);
     bot_client.skip = config.skip_enabled();
     bot_client.bed_skip = config.bed_skip_enabled();
     bot_client.bed_spam_click_delay = config.bed_spam_click_delay;
@@ -6429,7 +6433,7 @@ async fn main() -> Result<()> {
                             live
                         )),
                         None => print_mc_chat(
-                            "§f[§4BAF§f]: §eLive game ping not measured §7(it runs only while adaptive bed timing is on, from ~15s after login) — showing edge probe only",
+                            "§f[§4BAF§f]: §eLive game ping not measured §7(enable adaptive_bed_timing in config or the panel; pinger starts ~15s after login) — showing edge probe only",
                         ),
                     }
                     // SLP edge probe for comparison — explicitly labelled so it is
