@@ -37,6 +37,9 @@ type ScoreboardTeams = Arc<RwLock<HashMap<String, (String, String, Vec<String>)>
 /// (is_buy_order, item_tag, order_identity, filled_amount)
 type ManagingOrderContext =
     Arc<RwLock<Option<(bool, String, Option<(bool, String)>, Option<u64>)>>>;
+/// Pending purchase context: `(auction_uuid, expected item name, queued_at)`.
+type PendingPurchaseEntry = (String, Option<String>, std::time::Instant);
+type PendingPurchaseQueue = Arc<RwLock<VecDeque<PendingPurchaseEntry>>>;
 
 /// Connection wait duration (seconds) - time to wait for bot connection to establish
 const CONNECTION_WAIT_SECONDS: u64 = 2;
@@ -1051,12 +1054,20 @@ pub enum BotEvent {
         via_bed: Option<bool>,
         /// Epoch-ms when "Putting coins in escrow..." was received.
         purchased_at_ms: Option<i64>,
+        /// Auction id of the BIN listing that was purchased.
+        auction_uuid: Option<String>,
+        /// Purse snapshot taken when the purchase chat line arrived.
+        purse: Option<u64>,
     },
     /// Item sold on AH
     ItemSold {
         item_name: String,
         price: u64,
         buyer: String,
+        /// Auction id from the sold chat clickEvent (/viewauction <uuid>).
+        auction_uuid: Option<String>,
+        /// Purse snapshot taken when the sold chat line arrived.
+        purse: Option<u64>,
     },
     /// Bazaar order placed successfully
     BazaarOrderPlaced {
@@ -1064,12 +1075,18 @@ pub enum BotEvent {
         amount: u64,
         price_per_unit: f64,
         is_buy_order: bool,
+        /// Purse snapshot taken when the order was placed.
+        purse: Option<u64>,
     },
     /// AH BIN auction listed successfully
     AuctionListed {
         item_name: String,
         starting_bid: u64,
         duration_hours: u64,
+        /// Auction id extracted from the listing confirmation when present.
+        auction_uuid: Option<String>,
+        /// Purse snapshot taken when the listing confirmation arrived.
+        purse: Option<u64>,
     },
     /// A bazaar buy/sell order was fully filled and is ready to collect.
     /// Carries the parsed item name and order type so the tracker can mark
@@ -1086,6 +1103,8 @@ pub enum BotEvent {
         /// filled amount could not be determined (falls back to the tracker's
         /// original order amount).
         claimed_amount: Option<u64>,
+        /// Purse snapshot taken when the collection was confirmed.
+        purse: Option<u64>,
     },
     /// A bazaar order was cancelled during ManageOrders.
     BazaarOrderCancelled {
@@ -1096,11 +1115,17 @@ pub enum BotEvent {
         /// should NOT call `remove_order` again because the collected event
         /// already removed the tracker entry.
         already_collected: bool,
+        /// Purse snapshot taken when the cancellation was confirmed.
+        purse: Option<u64>,
     },
     /// An auction was cancelled via the web GUI
     AuctionCancelled {
         item_name: String,
         starting_bid: u64,
+        /// Auction id from the cancel chat clickEvent when present.
+        auction_uuid: Option<String>,
+        /// Purse snapshot taken when the cancellation was confirmed.
+        purse: Option<u64>,
     },
     /// Listing refused because the resolved slot's stack size differs from the
     /// count the listing price was computed for (see `stack_price_mismatch`).
@@ -1300,6 +1325,9 @@ impl BotClient {
             manage_orders_processed: Arc::new(RwLock::new(std::collections::HashSet::new())),
             cancel_auction_item_name: Arc::new(RwLock::new(String::new())),
             cancel_auction_starting_bid: Arc::new(RwLock::new(0)),
+            cancel_auction_relist: Arc::new(RwLock::new(None)),
+            cancel_auction_inventory_baseline: Arc::new(RwLock::new(None)),
+            pending_purchases: Arc::new(RwLock::new(VecDeque::new())),
             manage_orders_deadline: Arc::new(RwLock::new(None)),
             bazaar_flips_paused: self.bazaar_flips_paused.clone(),
             chat_batch_buffer: self.chat_batch_buffer.clone(),
@@ -2135,6 +2163,17 @@ pub struct BotClientState {
     pub cancel_auction_item_name: Arc<RwLock<String>>,
     /// Starting bid of the auction to cancel (for accurate identification).
     pub cancel_auction_starting_bid: Arc<RwLock<i64>>,
+    /// When the active cancellation is a finder-driven relist, the pending
+    /// relist to execute after the cancel is confirmed.
+    pub cancel_auction_relist: Arc<RwLock<Option<crate::types::RelistSpec>>>,
+    /// In-flight /viewauction purchase contexts: `(auction_uuid, optional
+    /// expected item name, queued_at)`. A small FIFO instead of one slot so a
+    /// fast next purchase cannot overwrite the previous purchase's id before
+    /// its "You purchased" chat line arrives.
+    pub pending_purchases: PendingPurchaseQueue,
+    /// Inventory count of the item before a RelistAuction cancel; the re-list
+    /// append waits until the returned item increases this count.
+    pub cancel_auction_inventory_baseline: Arc<RwLock<Option<u64>>>,
     /// Deadline for the current ManageOrders run. Set at the start of each
     /// ManageOrders command so that all window handlers (Branch A/B/C) can
     /// bail out early instead of waiting for the external 60-second timeout.
@@ -2262,6 +2301,9 @@ impl Default for BotClientState {
             manage_orders_processed: Arc::new(RwLock::new(std::collections::HashSet::new())),
             cancel_auction_item_name: Arc::new(RwLock::new(String::new())),
             cancel_auction_starting_bid: Arc::new(RwLock::new(0)),
+            cancel_auction_relist: Arc::new(RwLock::new(None)),
+            cancel_auction_inventory_baseline: Arc::new(RwLock::new(None)),
+            pending_purchases: Arc::new(RwLock::new(VecDeque::new())),
             manage_orders_deadline: Arc::new(RwLock::new(None)),
             bazaar_flips_paused: Arc::new(AtomicBool::new(false)),
             chat_batch_buffer: Arc::new(RwLock::new(Vec::new())),
@@ -3452,12 +3494,20 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                             item_name.clone(),
                         ));
                     }
+                    let pending_uuid = take_pending_purchase_uuid(&state, &item_name);
+                    let chat_uuid = serde_json::to_string(&chat.message())
+                        .ok()
+                        .as_deref()
+                        .and_then(extract_viewauction_uuid)
+                        .or_else(|| extract_viewauction_uuid(&clean_message));
                     let _ = state.event_tx.send(BotEvent::ItemPurchased {
                         item_name,
                         price,
                         buy_speed_ms,
                         via_bed,
                         purchased_at_ms,
+                        auction_uuid: chat_uuid.or(pending_uuid),
+                        purse: state.get_purse(),
                     });
                 }
             } else if clean_message.contains("Putting coins in escrow") {
@@ -3524,6 +3574,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     reset_bed_skip_before_purchase();
                     *state.purchase_start_time.write() = None;
                     *state.pending_purchase_at_ms.write() = None;
+                    clear_pending_purchases(&state);
                     state.bed_timing_active.store(false, Ordering::Relaxed);
                     // "You cannot view this auction!" means no booster cookie — alert user
                     if clean_message.contains("You cannot view this auction!") {
@@ -3585,15 +3636,17 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     // The bid is only known when WE asked for this cancel; a
                     // hand-cancelled auction reports 0 rather than a wrong number.
                     let requested = state.cancel_auction_item_name.read().clone();
-                    let bid = if !requested.is_empty()
-                        && remove_mc_colors(&requested).to_lowercase()
-                            == remove_mc_colors(&item).to_lowercase()
-                    {
+                    let bid = if !requested.is_empty() && relist_match_names(&requested, &item) {
                         (*state.cancel_auction_starting_bid.read()).max(0) as u64
                     } else {
                         0
                     };
-                    emit_auction_cancelled(&state, item, bid, "chat confirmation");
+                    let cancel_uuid = serde_json::to_string(&chat.message())
+                        .ok()
+                        .as_deref()
+                        .and_then(extract_viewauction_uuid)
+                        .or_else(|| extract_viewauction_uuid(&clean_message));
+                    emit_auction_cancelled(&state, item, bid, cancel_uuid, "chat confirmation");
                 }
             } else if clean_message.contains("[Auction]")
                 && clean_message.contains("bought")
@@ -3642,7 +3695,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                                 sold_queue.push_back(u.clone());
                             }
                         }
-                        *state.claim_sold_uuid.write() = uuid;
+                        *state.claim_sold_uuid.write() = uuid.clone();
                         // An auction sold — a slot is now free; clear the auction-limit flag.
                         if state.auction_at_limit.load(Ordering::Relaxed) {
                             info!("[Auction] Auction sold, clearing auction-limit flag");
@@ -3652,6 +3705,8 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                             item_name,
                             price,
                             buyer,
+                            auction_uuid: uuid,
+                            purse: state.get_purse(),
                         });
                     }
                 }
@@ -3722,6 +3777,11 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 let item = state.auction_item_name.read().clone();
                 let bid = *state.auction_starting_bid.read();
                 let dur = *state.auction_duration_hours.read();
+                let listed_uuid = serde_json::to_string(&chat.message())
+                    .ok()
+                    .as_deref()
+                    .and_then(extract_viewauction_uuid)
+                    .or_else(|| extract_viewauction_uuid(&clean_message));
 
                 // Diagnostic safety check: verify the listed item roughly matches what
                 // we intended.  Hypixel includes reforge/star prefixes (e.g. "Withered
@@ -3792,6 +3852,8 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         item_name: item,
                         starting_bid: bid,
                         duration_hours: dur,
+                        auction_uuid: listed_uuid,
+                        purse: state.get_purse(),
                     });
                 }
             } else if clean_message.contains("This BIN sale is still in its grace period!") {
@@ -4693,8 +4755,12 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             info!("Sending chat message: {}", message);
             if message.starts_with('/') {
                 if is_viewauction_command(message) {
-                    // Arm the Idle auto-buy for the view this opens.
+                    // Arm the Idle auto-buy for the view this opens, and remember
+                    // which auction id is being viewed for purchase attribution.
                     *state.manual_viewauction_at.write() = Some(std::time::Instant::now());
+                    if let Some(uuid) = extract_viewauction_uuid(message) {
+                        push_pending_purchase(state, uuid, None);
+                    }
                 }
                 send_chat_command(bot, message);
             } else {
@@ -4714,6 +4780,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                 }
             };
             let chat_command = format!("/viewauction {}", uuid);
+            push_pending_purchase(state, uuid.to_string(), Some(flip.item_name.clone()));
 
             info!("Sending chat command: {}", chat_command);
 
@@ -5176,6 +5243,33 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             );
             *state.cancel_auction_item_name.write() = item_name.clone();
             *state.cancel_auction_starting_bid.write() = *starting_bid;
+            *state.cancel_auction_relist.write() = None;
+            *state.cancel_auction_inventory_baseline.write() = None;
+            send_chat_command(bot, "/ah");
+            *state.bot_state.write() = BotState::CancellingAuction;
+        }
+        CommandType::RelistAuction { spec } => {
+            if spec.old_starting_bid == 0 {
+                warn!(
+                    "[RelistAuction] Refusing relist for '{}' without the active listing price",
+                    spec.item_name
+                );
+                return;
+            }
+            info!(
+                "[RelistAuction] Cancelling '{}' @ {} to relist @ {} ({}h)",
+                spec.item_name, spec.old_starting_bid, spec.new_starting_bid, spec.duration_hours
+            );
+            *state.cancel_auction_item_name.write() = spec.item_name.clone();
+            *state.cancel_auction_starting_bid.write() = spec.old_starting_bid as i64;
+            *state.cancel_auction_relist.write() = Some(spec.clone());
+            let baseline = state
+                .cached_inventory_json
+                .read()
+                .as_deref()
+                .map(|j| inventory_matching_item_count(j, &spec.item_name))
+                .unwrap_or(0);
+            *state.cancel_auction_inventory_baseline.write() = Some(baseline);
             send_chat_command(bot, "/ah");
             *state.bot_state.write() = BotState::CancellingAuction;
         }
@@ -5797,6 +5891,7 @@ async fn handle_window_interaction(
                         let _ = state.event_tx.send(BotEvent::ChatMessage(msg.to_string()));
                         *state.purchase_start_time.write() = None;
                         *state.pending_purchase_at_ms.write() = None;
+                        clear_pending_purchases(state);
                         send_raw_close(bot, window_id, &state.handlers);
                     }
                 }
@@ -6108,6 +6203,7 @@ async fn handle_window_interaction(
                         amount,
                         price_per_unit,
                         is_buy_order,
+                        purse: state.get_purse(),
                     });
                     info!("[Bazaar] ===== ORDER COMPLETE =====");
                 }
@@ -6600,6 +6696,8 @@ async fn handle_window_interaction(
                 if !found {
                     info!("[CancelAuction] Target auction not found in Manage Auctions, closing window and going idle");
                     send_raw_close(bot, window_id, &state.handlers);
+                    *state.cancel_auction_relist.write() = None;
+                    *state.cancel_auction_inventory_baseline.write() = None;
                     *state.bot_state.write() = BotState::Idle;
                 }
             } else if window_title.contains("BIN Auction View")
@@ -6615,15 +6713,32 @@ async fn handle_window_interaction(
                 } else {
                     info!("[CancelAuction] Cancel Auction button not found, closing window and going idle");
                     send_raw_close(bot, window_id, &state.handlers);
+                    *state.cancel_auction_relist.write() = None;
+                    *state.cancel_auction_inventory_baseline.write() = None;
                     *state.bot_state.write() = BotState::Idle;
                 }
-                // Watchdog: go idle if no follow-up window in 2s
+                // Watchdog: go idle if no follow-up window in 2s. Do NOT
+                // discard the pending relist yet: Hypixel confirms cancellation
+                // via chat and that line can arrive after this 2s mark.
                 let cancel_state_ref = state.bot_state.clone();
+                let cancel_relist_ref = state.cancel_auction_relist.clone();
+                let cancel_baseline_ref = state.cancel_auction_inventory_baseline.clone();
+                let pending_spec = state.cancel_auction_relist.read().clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(tokio::time::Duration::from_millis(2000)).await;
                     if *cancel_state_ref.read() == BotState::CancellingAuction {
                         info!("[CancelAuction] No follow-up window after 2s, going idle");
                         *cancel_state_ref.write() = BotState::Idle;
+                    }
+                    tokio::time::sleep(tokio::time::Duration::from_millis(13000)).await;
+                    if pending_spec.is_some() {
+                        let mut pending = cancel_relist_ref.write();
+                        if *pending == pending_spec
+                            && *cancel_state_ref.read() != BotState::CancellingAuction
+                        {
+                            *pending = None;
+                            *cancel_baseline_ref.write() = None;
+                        }
                     }
                 });
             } else if window_title.contains("Confirm") {
@@ -6652,6 +6767,7 @@ async fn handle_window_interaction(
                     state,
                     cancelled_name,
                     cancelled_bid.max(0) as u64,
+                    None,
                     "confirm window",
                 );
                 *state.bot_state.write() = BotState::Idle;
@@ -7395,6 +7511,7 @@ async fn handle_window_interaction(
                                 // Direct collection = fully filled. Use parsed filled
                                 // amount from lore; falls back to tracker amount in handler.
                                 claimed_amount: order_filled_amount,
+                                purse: state.get_purse(),
                             });
                             persistent_processed
                                 .write()
@@ -7576,6 +7693,7 @@ async fn handle_window_interaction(
                                                 // Partial fill — use filled amount parsed from
                                                 // the Manage Orders lore before we clicked.
                                                 claimed_amount: order_filled_amount,
+                                                purse: state.get_purse(),
                                             });
                                         // For BUY orders, cancel the remaining order after
                                         // collecting the partial fill.  This lets cofl send
@@ -7636,6 +7754,7 @@ async fn handle_window_interaction(
                                                                 ),
                                                                 is_buy_order: true,
                                                                 already_collected: true,
+                                                                purse: state.get_purse(),
                                                             },
                                                         );
                                                     } else {
@@ -7764,6 +7883,7 @@ async fn handle_window_interaction(
                                                 // Partial or full fill from Order Options — use
                                                 // filled amount parsed from the Manage Orders lore.
                                                 claimed_amount: order_filled_amount,
+                                                purse: state.get_purse(),
                                             });
                                     }
                                 } else {
@@ -7806,6 +7926,7 @@ async fn handle_window_interaction(
                                                             ),
                                                             is_buy_order: *ctx_is_buy,
                                                             already_collected: true,
+                                                            purse: state.get_purse(),
                                                         },
                                                     );
                                                 }
@@ -7853,6 +7974,7 @@ async fn handle_window_interaction(
                                                     ),
                                                     is_buy_order: *ctx_is_buy,
                                                     already_collected: false,
+                                                    purse: state.get_purse(),
                                                 },
                                             );
                                         }
@@ -10859,6 +10981,7 @@ fn emit_auction_cancelled(
     state: &BotClientState,
     item_name: String,
     starting_bid: u64,
+    auction_uuid: Option<String>,
     source: &str,
 ) -> bool {
     let key = remove_mc_colors(&item_name).to_lowercase();
@@ -10872,6 +10995,10 @@ fn emit_auction_cancelled(
                     "[CancelAuction] Duplicate cancel event for '{}' from {} — already reported",
                     key, source
                 );
+                // The webhook/event is deduped, but a pending finder relist
+                // must still be driven even if a manual cancel of the same
+                // item fired within the dedupe window.
+                maybe_schedule_relist_after_cancel(state, &item_name, starting_bid);
                 return false;
             }
         }
@@ -10882,10 +11009,205 @@ fn emit_auction_cancelled(
         source, item_name, starting_bid
     );
     let _ = state.event_tx.send(BotEvent::AuctionCancelled {
-        item_name,
+        item_name: item_name.clone(),
         starting_bid,
+        auction_uuid,
+        purse: state.get_purse(),
     });
+    maybe_schedule_relist_after_cancel(state, &item_name, starting_bid);
     true
+}
+
+fn normalize_relist_match_name(name: &str) -> String {
+    remove_mc_colors(name).trim().to_lowercase()
+}
+
+/// Tolerant item-name match between finder/active-snapshot names and Hypixel
+/// cancel chat text. Exact normalized names first; containment tolerates a
+/// reforge/star decorator present on only one side, for names long enough not
+/// to match an unrelated item.
+fn relist_match_names(a: &str, b: &str) -> bool {
+    let na = normalize_relist_match_name(a);
+    let nb = normalize_relist_match_name(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    let (short, long) = if na.len() <= nb.len() {
+        (na, nb)
+    } else {
+        (nb, na)
+    };
+    short.len() >= 4 && long.contains(&short)
+}
+
+/// Remove the just-cancelled listing from the cached Manage Auctions snapshot
+/// so the finder's activeAuctions feed and active counters stop counting it
+/// before the next GUI refresh.
+fn remove_cancelled_auction_cache(state: &BotClientState, item_name: &str, starting_bid: u64) {
+    let target = normalize_relist_match_name(item_name);
+    if let Some(cached) = state.cached_my_auctions_json.read().clone() {
+        if let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(&cached) {
+            let before = arr.len();
+            arr.retain(|entry| {
+                let is_active = entry.get("status").and_then(|s| s.as_str()) == Some("active");
+                if !is_active {
+                    return true;
+                }
+                let name_matches = entry
+                    .get("item_name")
+                    .and_then(|s| s.as_str())
+                    .map(|n| normalize_relist_match_name(n) == target)
+                    .unwrap_or(false);
+                if !name_matches {
+                    return true;
+                }
+                let bid = entry
+                    .get("starting_bid")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                starting_bid != 0 && bid != starting_bid
+            });
+            if arr.len() != before {
+                if let Ok(updated) = serde_json::to_string(&arr) {
+                    *state.cached_my_auctions_json.write() = Some(updated);
+                }
+                info!(
+                    "[CancelAuction] Removed '{}' @ {} from cached auction snapshot ({} -> {})",
+                    item_name,
+                    starting_bid,
+                    before,
+                    arr.len()
+                );
+            }
+        }
+    }
+    state
+        .active_auction_listings
+        .write()
+        .remove(&normalize_relist_match_name(item_name));
+}
+
+/// Total item count in the cached player inventory matching `item_name`.
+/// Uses the same tolerant name matching as cancel confirmation and sums each
+/// slot's `count` so stacked items that merge into an existing stack still
+/// register an increase when returned by a cancelled listing.
+fn inventory_matching_item_count(inv_json: &str, item_name: &str) -> u64 {
+    if item_name.trim().is_empty() {
+        return 0;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(inv_json) else {
+        return 0;
+    };
+    let Some(slots) = v.get("slots").and_then(|s| s.as_array()) else {
+        return 0;
+    };
+    slots
+        .iter()
+        .filter_map(|slot| {
+            let raw = slot
+                .get("displayName")
+                .and_then(|v| v.as_str())
+                .or_else(|| slot.get("name").and_then(|v| v.as_str()))?;
+            if !relist_match_names(raw, item_name) {
+                return None;
+            }
+            let count = slot
+                .get("count")
+                .and_then(|c| c.as_u64())
+                .filter(|c| *c > 0)
+                .unwrap_or(1);
+            Some(count)
+        })
+        .sum()
+}
+
+/// After a cancellation is confirmed, if it was a finder-driven relist, wait
+/// for the returned item to appear in the cached inventory and then queue the
+/// normal SellToAuction flow at the finder's new price.
+fn maybe_schedule_relist_after_cancel(
+    state: &BotClientState,
+    cancelled_item: &str,
+    cancelled_bid: u64,
+) {
+    let spec = {
+        let mut pending = state.cancel_auction_relist.write();
+        let matches = pending
+            .as_ref()
+            .map(|spec| {
+                relist_match_names(&spec.item_name, cancelled_item)
+                    && (cancelled_bid == 0
+                        || spec.old_starting_bid == 0
+                        || spec.old_starting_bid == cancelled_bid)
+            })
+            .unwrap_or(false);
+        if matches {
+            pending.take()
+        } else {
+            None
+        }
+    };
+    let Some(spec) = spec else {
+        return;
+    };
+    let resolved_bid = if cancelled_bid > 0 {
+        cancelled_bid
+    } else {
+        spec.old_starting_bid
+    };
+    remove_cancelled_auction_cache(state, cancelled_item, resolved_bid);
+    let Some(queue) = state.command_queue.read().clone() else {
+        warn!(
+            "[RelistAuction] No command queue available to relist '{}'",
+            spec.item_name
+        );
+        return;
+    };
+    let inventory_json = state.cached_inventory_json.clone();
+    let baseline = state
+        .cancel_auction_inventory_baseline
+        .write()
+        .take()
+        .unwrap_or(0);
+    let item_name = spec.item_name.clone();
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(8);
+        let mut found = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Some(inv) = inventory_json.read().clone() {
+                if inventory_matching_item_count(&inv, &item_name) > baseline {
+                    found = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        }
+        if !found {
+            warn!(
+                "[RelistAuction] '{}' did not reappear in cached inventory within 8s — not re-listing",
+                item_name
+            );
+            return;
+        }
+        info!(
+            "[RelistAuction] Re-listing '{}' at {} coins for {}h (was {})",
+            item_name, spec.new_starting_bid, spec.duration_hours, spec.old_starting_bid
+        );
+        queue.enqueue(
+            crate::types::CommandType::SellToAuction {
+                item_name,
+                starting_bid: spec.new_starting_bid,
+                duration_hours: spec.duration_hours,
+                item_slot: None,
+                item_id: spec.item_id,
+                priced_count: spec.priced_count.max(1),
+            },
+            crate::types::CommandPriority::Normal,
+            false,
+        );
+    });
 }
 
 fn parse_sold_message(msg: &str) -> Option<(String, String, u64)> {
@@ -10930,6 +11252,66 @@ fn parse_claimed_sold_event_from_lore(
         .unwrap_or_else(|| "Unknown".to_string());
 
     Some((item_name.to_string(), price, buyer))
+}
+
+fn pending_purchase_names_match(a: &str, b: &str) -> bool {
+    let na = normalize_relist_match_name(a);
+    let nb = normalize_relist_match_name(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    let (short, long) = if na.len() <= nb.len() {
+        (na, nb)
+    } else {
+        (nb, na)
+    };
+    short.len() >= 4 && long.contains(&short)
+}
+
+fn push_pending_purchase(state: &BotClientState, auction_uuid: String, item_name: Option<String>) {
+    let mut pending = state.pending_purchases.write();
+    let now = std::time::Instant::now();
+    pending.retain(|(_, _, at)| {
+        now.saturating_duration_since(*at) < std::time::Duration::from_secs(20)
+    });
+    if item_name.is_none() {
+        // A new manually-opened /viewauction supersedes an earlier unnamed one.
+        pending.retain(|(_, name, _)| name.is_some());
+    }
+    while pending.len() >= 16 {
+        pending.pop_front();
+    }
+    pending.push_back((auction_uuid, item_name, now));
+}
+
+fn take_pending_purchase_uuid(state: &BotClientState, item_name: &str) -> Option<String> {
+    let mut pending = state.pending_purchases.write();
+    let now = std::time::Instant::now();
+    pending.retain(|(_, _, at)| {
+        now.saturating_duration_since(*at) < std::time::Duration::from_secs(20)
+    });
+    let idx = pending
+        .iter()
+        .position(|(_, name, _)| {
+            name.as_deref()
+                .is_some_and(|name| pending_purchase_names_match(name, item_name))
+        })
+        .or_else(|| {
+            if pending.len() == 1 {
+                Some(0)
+            } else {
+                pending.iter().position(|(_, name, _)| name.is_none())
+            }
+        });
+    idx.and_then(|i| pending.remove(i))
+        .map(|(auction_uuid, _, _)| auction_uuid)
+}
+
+fn clear_pending_purchases(state: &BotClientState) {
+    state.pending_purchases.write().clear();
 }
 
 /// Extract UUID from a message that might contain "/viewauction <UUID>".
@@ -12360,5 +12742,27 @@ mod tests {
         assert_eq!(format_price_for_sign(1234567.84), "1,234,567.8");
         // 1234567.06 * 10 = 12345670.6 → rounds to 12345671 → frac_digit = 1
         assert_eq!(format_price_for_sign(1234567.06), "1,234,567.1");
+    }
+
+    #[test]
+    fn test_inventory_matching_item_count_requires_increase() {
+        let before = r#"{"slots":[{"displayName":"§9Enchanted Diamond","count":2,"slot":9}]}"#;
+        let after = r#"{"slots":[{"displayName":"§9Enchanted Diamond","count":5,"slot":9}]}"#;
+        assert_eq!(
+            inventory_matching_item_count(before, "Enchanted Diamond"),
+            2
+        );
+        assert_eq!(inventory_matching_item_count(after, "Enchanted Diamond"), 5);
+        assert_eq!(inventory_matching_item_count(before, "Diamond Sword"), 0);
+    }
+
+    #[test]
+    fn test_pending_purchase_names_match_tolerates_colors_and_reforge() {
+        assert!(pending_purchase_names_match(
+            "§6Heroic Hyperion",
+            "Heroic Hyperion"
+        ));
+        assert!(pending_purchase_names_match("Hyperion", "Heroic Hyperion"));
+        assert!(!pending_purchase_names_match("Hyperion", "Terminator"));
     }
 }

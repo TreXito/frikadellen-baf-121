@@ -247,7 +247,7 @@ fn format_purse(n: u64) -> String {
 }
 
 pub async fn send_webhook_auth_failed(
-    ingame_name: &str,
+    _ingame_name: &str,
     attempt: u32,
     max_retries: u32,
     error: &str,
@@ -256,13 +256,15 @@ pub async fn send_webhook_auth_failed(
 ) {
     let description = if attempt >= max_retries {
         format!(
-            "**{}** — all {} authentication attempts failed.\nThe process will restart automatically.",
-            ingame_name, max_retries
+            "All {} authentication attempts failed.\nThe process will restart automatically.",
+            max_retries
         )
     } else {
         format!(
-            "**{}** — authentication failed (attempt {}/{}).\n```\n{}\n```",
-            ingame_name, attempt, max_retries, error
+            "Authentication failed (attempt {}/{}).\n```\n{}\n```",
+            attempt,
+            max_retries,
+            redact_account(error, _ingame_name)
         )
     };
 
@@ -272,8 +274,7 @@ pub async fn send_webhook_auth_failed(
             "description": description,
             "color": 0xe74c3cu32,
             "footer": {
-                "text": format!("BAF - {}", ingame_name),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": "BAF"
             },
             "timestamp": chrono::Utc::now().to_rfc3339()
         }]
@@ -285,7 +286,7 @@ pub async fn send_webhook_auth_failed(
 /// Notify (and optionally ping) the owner that a player is visiting the bot's
 /// island. `visitor` is the bare Minecraft name (rank/color stripped).
 pub async fn send_webhook_island_visitor(
-    ingame_name: &str,
+    _ingame_name: &str,
     visitor: &str,
     discord_id: Option<&str>,
     webhook_url: &str,
@@ -299,8 +300,7 @@ pub async fn send_webhook_island_visitor(
                 "url": format!("https://mc-heads.net/avatar/{}/64.png", visitor)
             },
             "footer": {
-                "text": format!("BAF - {}", ingame_name),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": "BAF"
             },
             "timestamp": chrono::Utc::now().to_rfc3339()
         }]
@@ -320,15 +320,14 @@ pub async fn send_webhook_name_mention(
 ) {
     // Discord code-fence the raw line so @-style text or markdown in the chat
     // message can't trigger extra pings or formatting.
-    let safe_line = chat_line.replace('`', "'");
+    let safe_line = redact_account(chat_line, ingame_name).replace('`', "'");
     let payload = serde_json::json!({
         "embeds": [{
             "title": "💬 You were mentioned",
             "description": format!("```\n{}\n```", safe_line),
             "color": 0xf1c40fu32,
             "footer": {
-                "text": format!("BAF - {}", ingame_name),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": "BAF"
             },
             "timestamp": chrono::Utc::now().to_rfc3339()
         }]
@@ -338,7 +337,7 @@ pub async fn send_webhook_name_mention(
 }
 
 pub async fn send_webhook_initialized(
-    ingame_name: &str,
+    _ingame_name: &str,
     ah_enabled: bool,
     bazaar_enabled: bool,
     connection_id: Option<&str>,
@@ -352,7 +351,7 @@ pub async fn send_webhook_initialized(
         now_unix()
     );
     if let Some((tier, expires)) = premium {
-        description.push_str(&format!("\n\n**Coflnet {}** expires {}", tier, expires));
+        description.push_str(&format!("\n**Coflnet {}** expires {}", tier, expires));
     }
 
     let mut fields: Vec<serde_json::Value> = Vec::new();
@@ -370,8 +369,7 @@ pub async fn send_webhook_initialized(
             "description": description,
             "color": 0x00ff88u32,
             "footer": {
-                "text": format!("BAF - {}", ingame_name),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": "BAF"
             }
         })
     } else {
@@ -381,8 +379,7 @@ pub async fn send_webhook_initialized(
             "color": 0x00ff88u32,
             "fields": fields,
             "footer": {
-                "text": format!("BAF - {}", ingame_name),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": "BAF"
             }
         })
     };
@@ -391,7 +388,7 @@ pub async fn send_webhook_initialized(
 }
 
 pub async fn send_webhook_startup_complete(
-    ingame_name: &str,
+    _ingame_name: &str,
     orders_found: u64,
     ah_enabled: bool,
     bazaar_enabled: bool,
@@ -400,7 +397,7 @@ pub async fn send_webhook_startup_complete(
     webhook_url: &str,
 ) {
     let mut description = format!(
-        "Ready to accept flips!\n\nAH Flips: {}\nBazaar Flips: {}",
+        "Ready to accept flips!\nAH {} • Bazaar {}",
         if ah_enabled {
             "✅ Enabled"
         } else {
@@ -413,39 +410,27 @@ pub async fn send_webhook_startup_complete(
         }
     );
     if let Some((tier, expires)) = premium {
-        description.push_str(&format!("\n\n**Coflnet {}** expires {}", tier, expires));
+        description.push_str(&format!("\n**Coflnet {}** expires {}", tier, expires));
     }
 
-    let mut fields = vec![
-        serde_json::json!({"name": "1️⃣ Cookie Check", "value": "```✓ Complete```", "inline": true}),
-        serde_json::json!({
-            "name": "2️⃣ Order Discovery",
-            "value": if bazaar_enabled {
-                format!("```✓ Found {} order(s)```", orders_found)
-            } else {
-                "```- Skipped (Bazaar disabled)```".to_string()
-            },
-            "inline": true
-        }),
-        serde_json::json!({"name": "3️⃣ Claim Items", "value": "```✓ Complete```", "inline": true}),
-    ];
-    if let Some(conn_id) = connection_id {
-        fields.push(serde_json::json!({
-            "name": "Connection ID",
-            "value": format!("`{}`", conn_id),
-            "inline": false
-        }));
+    let discovery = if bazaar_enabled {
+        format!("{orders_found} orders found")
+    } else {
+        "Order discovery skipped".to_string()
+    };
+    description.push_str(&format!(
+        "\n✓ Cookie checked • {discovery} • ✓ Items claimed"
+    ));
+    if let Some(id) = connection_id {
+        description.push_str(&format!("\nConnection ID `{id}`"));
     }
-
     let payload = serde_json::json!({
         "embeds": [{
             "title": "🚀 Startup Workflow Complete",
             "description": description,
             "color": 0x2ecc71u32,
-            "fields": fields,
             "footer": {
-                "text": format!("BAF - {}", ingame_name),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": "BAF"
             },
             "timestamp": chrono::Utc::now().to_rfc3339()
         }]
@@ -457,7 +442,7 @@ pub async fn send_webhook_startup_complete(
 // struct would obscure the mapping to webhook JSON.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_item_purchased(
-    ingame_name: &str,
+    _ingame_name: &str,
     item_name: &str,
     price: u64,
     target: Option<u64>,
@@ -471,13 +456,12 @@ pub async fn send_webhook_item_purchased(
     purchased_at_ms: Option<i64>,
     webhook_url: &str,
 ) {
-    let fields = build_purchase_fields(
+    let description = purchase_description(
+        item_name,
         price,
         target,
         profit,
         buy_speed_ms,
-        via_bed,
-        finder,
         auction_uuid,
         received_at_ms,
         purchased_at_ms,
@@ -485,15 +469,12 @@ pub async fn send_webhook_item_purchased(
     let safe_item = resolve_icon_tag(item_name, auction_uuid).await;
     let payload = serde_json::json!({
         "embeds": [{
-            "title": "🛒 Item Purchased Successfully",
-            "description": format!("**{}** • <t:{}:R>", item_name, now_unix()),
+            "title": "Flip Purchased",
+            "description": description,
             "color": 0x00ff00,
-            "fields": fields,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
             "footer": {
-                "text": format!("BAF • {}{}", ingame_name,
-                    purse.map(|p| format!(" • Purse: {} coins", format_purse(p))).unwrap_or_default()),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": trade_footer(purse, finder, via_bed)
             }
         }]
     });
@@ -507,7 +488,7 @@ pub async fn send_webhook_item_purchased(
 /// Sent instead of the ordinary purchase embed so a hand-bought item is obvious
 /// in the feed rather than showing up as a flip with every field blank.
 pub async fn send_webhook_manual_purchase(
-    ingame_name: &str,
+    _ingame_name: &str,
     item_name: &str,
     price: u64,
     purse: Option<u64>,
@@ -516,39 +497,20 @@ pub async fn send_webhook_manual_purchase(
     webhook_url: &str,
 ) {
     let safe_item = resolve_icon_tag(item_name, auction_uuid).await;
-    let mut fields = vec![serde_json::json!({
-        "name": "💸 Paid",
-        "value": format!("```fix\n{} coins\n```", format_number(price as f64)),
-        "inline": true
-    })];
+    let mut description = item_header(item_name, auction_uuid, false);
+    description.push_str(&format!("\nPaid **{} coins**", format_number(price as f64)));
     if let Some(ms) = buy_speed_ms {
-        fields.push(serde_json::json!({
-            "name": "⚡ Buy Speed",
-            "value": format!("```fix\n{} ms\n```", ms),
-            "inline": true
-        }));
+        description.push_str(&format!(" • Buy **{ms}ms**"));
     }
-    if let Some(uuid) = auction_uuid {
-        fields.push(serde_json::json!({
-            "name": "🔗 Auction",
-            "value": format!("[View](https://sky.coflnet.com/auction/{})", uuid),
-            "inline": true
-        }));
-    }
+    description.push_str("\n*Manual buy without a finder, target or profit estimate.*");
     let payload = serde_json::json!({
         "embeds": [{
             "title": "🖐️ Manual Purchase",
-            "description": format!(
-                "**{}** • <t:{}:R>\n*Not from a flip — no finder, target or expected profit.*",
-                item_name, now_unix()
-            ),
+            "description": description,
             "color": 0xe67e22u32,
-            "fields": fields,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
             "footer": {
-                "text": format!("BAF • {}{}", ingame_name,
-                    purse.map(|p| format!(" • Purse: {} coins", format_purse(p))).unwrap_or_default()),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": trade_footer(purse, None, None)
             }
         }]
     });
@@ -557,7 +519,7 @@ pub async fn send_webhook_manual_purchase(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_item_sold(
-    ingame_name: &str,
+    _ingame_name: &str,
     item_name: &str,
     price: u64,
     buyer: &str,
@@ -579,65 +541,28 @@ pub async fn send_webhook_item_sold(
         Some(_) => "Item Sold (Loss)",
         None => "Item Sold",
     };
-    let mut fields = vec![
-        serde_json::json!({
-            "name": "👤 Buyer",
-            "value": format!("```\n{}\n```", buyer),
-            "inline": true
-        }),
-        serde_json::json!({
-            "name": "💵 Sale Price",
-            "value": format!("```fix\n{} coins\n```", format_number(price as f64)),
-            "inline": true
-        }),
-    ];
+    let mut description = item_header(item_name, auction_uuid, true);
+    description.push_str(&format!(
+        "\nSold for **{} coins** • Buyer `{buyer}`",
+        format_number(price as f64)
+    ));
     if let Some(p) = profit {
-        let sign = if p >= 0 { "+" } else { "-" };
-        let abs_profit = if p >= 0 { p as f64 } else { (-p) as f64 };
-        fields.push(serde_json::json!({
-            "name": "💰 Net Profit",
-            "value": format!("```diff\n{}{} coins\n```", sign, format_number(abs_profit)),
-            "inline": true
-        }));
-        // ROI percentage (matching TypeScript sendWebhookItemSold)
-        if let Some(bp) = buy_price {
-            if bp > 0 {
-                let roi = (p as f64 / bp as f64) * 100.0;
-                fields.push(serde_json::json!({
-                    "name": "📊 ROI",
-                    "value": format!("```{:.1}%```", roi),
-                    "inline": true
-                }));
-            }
+        description.push_str(&format!("\nNet **{}**", signed_coins(p)));
+        if let Some(bp) = buy_price.filter(|bp| *bp > 0) {
+            description.push_str(&format!(" • ROI **{:.1}%**", p as f64 / bp as f64 * 100.0));
         }
     }
     if let Some(secs) = time_to_sell_secs {
-        fields.push(serde_json::json!({
-            "name": "⏱️ Time to Sell",
-            "value": format!("```\n{}\n```", format_duration(secs)),
-            "inline": true
-        }));
-    }
-    if let Some(uuid) = auction_uuid {
-        if !uuid.is_empty() {
-            fields.push(serde_json::json!({
-                "name": "🔗 Auction Link",
-                "value": format!("[View on Coflnet](https://sky.coflnet.com/auction/{}?refId=9KKPN9)", uuid),
-                "inline": false
-            }));
-        }
+        description.push_str(&format!("\nSold in **{}**", format_duration(secs)));
     }
     let payload = serde_json::json!({
         "embeds": [{
             "title": format!("{} {}", status_emoji, title),
-            "description": format!("**{}** • <t:{}:R>", item_name, now_unix()),
+            "description": description,
             "color": 0x0099ff,
-            "fields": fields,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
             "footer": {
-                "text": format!("BAF • {}{}", ingame_name,
-                    purse.map(|p| format!(" • Purse: {} coins", format_purse(p))).unwrap_or_default()),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": trade_footer(purse, None, None)
             }
         }]
     });
@@ -713,7 +638,7 @@ pub fn digest_order_cancelled(purse: Option<u64>) {
 
 /// Spawn the bazaar digest flusher: every `interval_secs`, if any bazaar order
 /// activity accumulated, post ONE consolidated embed and reset the accumulator.
-pub fn spawn_bazaar_digest_flusher(webhook_url: String, ingame_name: String, interval_secs: u64) {
+pub fn spawn_bazaar_digest_flusher(webhook_url: String, _ingame_name: String, interval_secs: u64) {
     let interval = interval_secs.max(10);
     tokio::spawn(async move {
         loop {
@@ -725,17 +650,12 @@ pub fn spawn_bazaar_digest_flusher(webhook_url: String, ingame_name: String, int
                     _ => continue,
                 }
             };
-            post_bazaar_digest(&webhook_url, &ingame_name, &snapshot, interval).await;
+            post_bazaar_digest(&webhook_url, &snapshot, interval).await;
         }
     });
 }
 
-async fn post_bazaar_digest(
-    webhook_url: &str,
-    ingame_name: &str,
-    d: &BazaarDigest,
-    window_secs: u64,
-) {
+async fn post_bazaar_digest(webhook_url: &str, d: &BazaarDigest, window_secs: u64) {
     let net = d.net_profit;
     let color: u32 = if !d.has_profit {
         0x3498db // neutral blue when nothing collected with a profit figure
@@ -744,33 +664,53 @@ async fn post_bazaar_digest(
     } else {
         0xe74c3c
     };
-    let mut fields = vec![
-        serde_json::json!({"name": "🛒 Placed", "value": format!("```fix\n{}  (BUY {} / SELL {})\n```", d.placed, d.buy_placed, d.sell_placed), "inline": true}),
-        serde_json::json!({"name": "✅ Collected", "value": format!("```fix\n{}\n```", d.collected), "inline": true}),
-        serde_json::json!({"name": "🚫 Cancelled", "value": format!("```fix\n{}\n```", d.cancelled), "inline": true}),
-    ];
+    let mut description = format!(
+        "Last {window_secs}s • <t:{}:R>\nPlaced **{}** ({} buy / {} sell)\nCollected **{}** • Cancelled **{}**",
+        now_unix(),
+        d.placed,
+        d.buy_placed,
+        d.sell_placed,
+        d.collected,
+        d.cancelled
+    );
     if d.has_profit {
-        let sign = if net >= 0 { "+" } else { "-" };
-        fields.push(serde_json::json!({
-            "name": "💰 Net Profit",
-            "value": format!("```diff\n{}{} coins\n```", sign, format_number(net.unsigned_abs() as f64)),
-            "inline": false
-        }));
+        description.push_str(&format!("\nNet **{}**", signed_coins(net)));
     }
     let payload = serde_json::json!({
         "embeds": [{
             "title": "📦 Bazaar Activity",
-            "description": format!("Summary of the last {}s • <t:{}:R>", window_secs, now_unix()),
+            "description": description,
             "color": color,
-            "fields": fields,
             "footer": {
-                "text": format!("BAF • {}{}", ingame_name,
-                    d.latest_purse.map(|p| format!(" • Purse: {} coins", format_purse(p))).unwrap_or_default()),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": trade_footer(d.latest_purse, None, None)
             }
         }]
     });
     post_embed(webhook_url, payload).await;
+}
+
+fn order_description(
+    item: &str,
+    amount: Option<u64>,
+    unit: Option<f64>,
+    total: Option<f64>,
+) -> String {
+    let mut text = item_header(item, None, false);
+    let mut details = Vec::new();
+    if let Some(qty) = amount {
+        details.push(format!("Qty **{qty}**"));
+    }
+    if let Some(price) = unit {
+        details.push(format!("**{} coins** each", format_number(price)));
+    }
+    if let Some(price) = total {
+        details.push(format!("Total **{} coins**", format_number(price)));
+    }
+    if !details.is_empty() {
+        text.push('\n');
+        text.push_str(&details.join(" • "));
+    }
+    text
 }
 
 // ── Finder flip feed ─────────────────────────────────────────
@@ -853,7 +793,7 @@ pub fn spawn_found_flip_flusher(webhook_url: String) {
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub async fn send_webhook_bazaar_order_placed(
-    ingame_name: &str,
+    _ingame_name: &str,
     item_name: &str,
     amount: u64,
     price_per_unit: f64,
@@ -871,23 +811,22 @@ pub async fn send_webhook_bazaar_order_placed(
     let order_emoji = if is_buy_order { "🛒" } else { "🏷️" };
     let color: u32 = if is_buy_order { 0x00cccc } else { 0xff9900 };
     let safe_item = sanitize_item_name(item_name);
+    let mut description = order_description(
+        item_name,
+        Some(amount),
+        Some(price_per_unit),
+        Some(total_price),
+    );
+    description.push_str(&format!("\nActive orders **{active_orders}**"));
+
     let payload = serde_json::json!({
         "embeds": [{
             "title": format!("{} Bazaar {} Placed", order_emoji, order_type),
-            "description": format!("**{}** • <t:{}:R>", item_name, now_unix()),
+            "description": description,
             "color": color,
-            "fields": [
-                {"name": "📦 Amount",       "value": format!("```fix\n{}x\n```", amount),                     "inline": true},
-                {"name": "💵 Price/Unit",   "value": format!("```fix\n{} coins\n```", format_number(price_per_unit)), "inline": true},
-                {"name": "💰 Total Price",  "value": format!("```fix\n{} coins\n```", format_number(total_price)),    "inline": true},
-                {"name": "📊 Order Type",   "value": format!("```\n{}\n```", order_type),                     "inline": true},
-                {"name": "📋 Active Orders", "value": format!("```fix\n{}\n```", active_orders),              "inline": true},
-            ],
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
             "footer": {
-                "text": format!("BAF • {}{}", ingame_name,
-                    purse.map(|p| format!(" • Purse: {} coins", format_purse(p))).unwrap_or_default()),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": trade_footer(purse, None, None)
             }
         }]
     });
@@ -899,7 +838,7 @@ pub async fn send_webhook_bazaar_order_placed(
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub async fn send_webhook_bazaar_order_collected(
-    ingame_name: &str,
+    _ingame_name: &str,
     item_name: &str,
     is_buy_order: bool,
     amount: Option<u64>,
@@ -937,41 +876,22 @@ pub async fn send_webhook_bazaar_order_collected(
     };
     let safe_item = sanitize_item_name(item_name);
 
-    let mut fields = vec![
-        serde_json::json!({"name": "📊 Order Type", "value": format!("```\n{}\n```", order_type), "inline": false}),
-    ];
-    if let Some(amt) = amount {
-        fields.push(serde_json::json!({"name": "📦 Amount", "value": format!("```fix\n{}x\n```", amt), "inline": true}));
-    }
-    if let Some(ppu) = price_per_unit {
-        fields.push(serde_json::json!({"name": "💵 Price/Unit", "value": format!("```fix\n{} coins\n```", format_number(ppu)), "inline": true}));
-        if let Some(amt) = amount {
-            let total = ppu * amt as f64;
-            fields.push(serde_json::json!({"name": "💰 Total", "value": format!("```fix\n{} coins\n```", format_number(total)), "inline": true}));
-        }
-    }
+    let total = amount
+        .zip(price_per_unit)
+        .map(|(qty, price)| qty as f64 * price);
+    let mut description = order_description(item_name, amount, price_per_unit, total);
+    description.push_str(&format!("\nOrders left **{remaining_orders}**"));
     if let Some(p) = profit {
-        let sign = if p >= 0 { "+" } else { "-" };
-        let abs_profit = if p >= 0 { p as f64 } else { (-p) as f64 };
-        fields.push(serde_json::json!({
-            "name": if p >= 0 { "💰 Profit" } else { "💸 Loss" },
-            "value": format!("```diff\n{}{} coins\n```", sign, format_number(abs_profit)),
-            "inline": true
-        }));
+        description.push_str(&format!(" • Net **{}**", signed_coins(p)));
     }
-    fields.push(serde_json::json!({"name": "📋 Remaining Orders", "value": format!("```fix\n{}\n```", remaining_orders), "inline": true}));
-
     let payload = serde_json::json!({
         "embeds": [{
             "title": format!("{} Bazaar {} Collected{}", order_emoji, order_type, title_suffix),
-            "description": format!("**{}** • <t:{}:R>", item_name, now_unix()),
+            "description": description,
             "color": color,
-            "fields": fields,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
             "footer": {
-                "text": format!("BAF • {}{}", ingame_name,
-                    purse.map(|p| format!(" • Purse: {} coins", format_purse(p))).unwrap_or_default()),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": trade_footer(purse, None, None)
             }
         }]
     });
@@ -983,7 +903,7 @@ pub async fn send_webhook_bazaar_order_collected(
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub async fn send_webhook_bazaar_order_cancelled(
-    ingame_name: &str,
+    _ingame_name: &str,
     item_name: &str,
     is_buy_order: bool,
     amount: Option<u64>,
@@ -1001,32 +921,19 @@ pub async fn send_webhook_bazaar_order_cancelled(
     let color: u32 = 0x808080; // Gray for cancellation
     let safe_item = sanitize_item_name(item_name);
 
-    let mut fields = vec![
-        serde_json::json!({"name": "📊 Order Type", "value": format!("```\n{}\n```", order_type), "inline": false}),
-    ];
-    if let Some(amt) = amount {
-        fields.push(serde_json::json!({"name": "📦 Amount", "value": format!("```fix\n{}x\n```", amt), "inline": true}));
-    }
-    if let Some(ppu) = price_per_unit {
-        fields.push(serde_json::json!({"name": "💵 Price/Unit", "value": format!("```fix\n{} coins\n```", format_number(ppu)), "inline": true}));
-        if let Some(amt) = amount {
-            let total = ppu * amt as f64;
-            fields.push(serde_json::json!({"name": "💰 Total", "value": format!("```fix\n{} coins\n```", format_number(total)), "inline": true}));
-        }
-    }
-    fields.push(serde_json::json!({"name": "📋 Remaining Orders", "value": format!("```fix\n{}\n```", remaining_orders), "inline": true}));
-
+    let total = amount
+        .zip(price_per_unit)
+        .map(|(qty, price)| qty as f64 * price);
+    let mut description = order_description(item_name, amount, price_per_unit, total);
+    description.push_str(&format!("\nOrders left **{remaining_orders}**"));
     let payload = serde_json::json!({
         "embeds": [{
             "title": format!("{} Bazaar {} Cancelled", order_emoji, order_type),
-            "description": format!("**{}** • <t:{}:R>", item_name, now_unix()),
+            "description": description,
             "color": color,
-            "fields": fields,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
             "footer": {
-                "text": format!("BAF • {}{}", ingame_name,
-                    purse.map(|p| format!(" • Purse: {} coins", format_purse(p))).unwrap_or_default()),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": trade_footer(purse, None, None)
             }
         }]
     });
@@ -1034,18 +941,17 @@ pub async fn send_webhook_bazaar_order_cancelled(
 }
 
 /// Webhook sent when the bazaar daily sell value limit is reached.
-pub async fn send_webhook_bazaar_daily_limit(ingame_name: &str, webhook_url: &str) {
+pub async fn send_webhook_bazaar_daily_limit(_ingame_name: &str, webhook_url: &str) {
     let payload = serde_json::json!({
         "embeds": [{
             "title": "⚠️ Bazaar Daily Limit Reached",
-            "description": format!("Bazaar flips disabled for **{}** until 0:00 UTC daily reset.", ingame_name),
+            "description": "Bazaar flips disabled until the 0:00 UTC daily reset.",
             "color": 0xFF0000u32,
             "fields": [
                 {"name": "⏰ Resets At", "value": format!("<t:{}:R>", next_utc_midnight_unix()), "inline": true},
             ],
             "footer": {
-                "text": format!("BAF • {}", ingame_name),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": "BAF"
             }
         }]
     });
@@ -1059,33 +965,33 @@ pub fn next_utc_midnight_unix() -> u64 {
     now + (86400 - secs_since_midnight)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_auction_listed(
-    ingame_name: &str,
+    _ingame_name: &str,
     item_name: &str,
     starting_bid: u64,
     duration_hours: u64,
+    auction_uuid: Option<&str>,
     purse: Option<u64>,
     active_listings: usize,
     webhook_url: &str,
 ) {
-    let safe_item = sanitize_item_name(item_name);
+    let safe_item = resolve_icon_tag(item_name, auction_uuid).await;
     let expires_unix = now_unix() + duration_hours * 3600;
+    let description = format!(
+        "{}\nBIN **{} coins** • **{duration_hours}h** • Expires <t:{expires_unix}:R>\nActive listings **{active_listings}**",
+        item_header(item_name, auction_uuid, false),
+        format_number(starting_bid as f64)
+    );
+
     let payload = serde_json::json!({
         "embeds": [{
             "title": "🏷️ BIN Auction Listed",
-            "description": format!("**{}** • <t:{}:R>", item_name, now_unix()),
+            "description": description,
             "color": 0xe67e22u32,
-            "fields": [
-                {"name": "💵 BIN Price",  "value": format!("```fix\n{} coins\n```", format_number(starting_bid as f64)), "inline": true},
-                {"name": "⏳ Duration",   "value": format!("```\n{}h\n```", duration_hours),                             "inline": true},
-                {"name": "📅 Expires",    "value": format!("<t:{}:R>", expires_unix),                                    "inline": true},
-                {"name": "📋 Active Listings", "value": format!("```fix\n{}\n```", active_listings),                     "inline": true},
-            ],
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
             "footer": {
-                "text": format!("BAF • {}{}", ingame_name,
-                    purse.map(|p| format!(" • Purse: {} coins", format_purse(p))).unwrap_or_default()),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": trade_footer(purse, None, None)
             }
         }]
     });
@@ -1098,7 +1004,7 @@ pub async fn send_webhook_banned(
     discord_id: Option<&str>,
     webhook_url: &str,
 ) {
-    let parsed = parse_ban_reason(reason);
+    let parsed = parse_ban_reason(&redact_account(reason, ingame_name));
 
     let mut fields: Vec<serde_json::Value> = Vec::new();
     if let Some(duration) = &parsed.duration {
@@ -1145,31 +1051,23 @@ pub async fn send_webhook_banned(
         "⛔ Bot Banned / Disconnected"
     };
 
-    let description = if parsed.is_security_ban {
-        if parsed.clean_text.is_empty() {
-            format!("**{}** has been security blocked.\nCheck <https://www.hypixel.net/security-block> for details.", ingame_name)
-        } else {
-            format!(
-                "**{}** has been security blocked.\n\n{}",
-                ingame_name, parsed.clean_text
-            )
-        }
-    } else if parsed.clean_text.is_empty() {
-        format!("**{}** has been banned.", ingame_name)
+    let mut description = if parsed.is_security_ban {
+        "This account has been security blocked.".to_string()
     } else {
-        format!(
-            "**{}** has been banned.\n\n{}",
-            ingame_name, parsed.clean_text
-        )
+        "This account has been banned.".to_string()
     };
+    if !parsed.clean_text.is_empty() {
+        description.push_str(&format!("\n\n{}", parsed.clean_text));
+    } else if parsed.is_security_ban {
+        description.push_str("\nCheck <https://www.hypixel.net/security-block> for details.");
+    }
 
     let mut embed = serde_json::json!({
         "title": title,
         "description": description,
         "color": 0xe74c3cu32,
         "footer": {
-            "text": format!("BAF - {}", ingame_name),
-            "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+            "text": "BAF"
         },
         "timestamp": chrono::Utc::now().to_rfc3339()
     });
@@ -1222,21 +1120,17 @@ pub async fn send_webhook_banned_public(reason: &str) {
 /// Send a webhook when "You cannot view this auction!" is detected (no booster cookie).
 /// Pings the user so they can manually log in and buy a booster cookie.
 pub async fn send_webhook_no_cookie(
-    ingame_name: &str,
+    _ingame_name: &str,
     discord_id: Option<&str>,
     webhook_url: &str,
 ) {
     let payload = serde_json::json!({
         "embeds": [{
             "title": "🍪 No Booster Cookie",
-            "description": format!(
-                "**{}** received \"You cannot view this auction!\" — this usually means the account has no active booster cookie.\n\nPlease log in manually and buy a booster cookie, then start the bot again.",
-                ingame_name
-            ),
+            "description": "Received \"You cannot view this auction!\" This usually means the account has no active booster cookie.\n\nLog in manually and buy a booster cookie, then start the bot again.",
             "color": 0xe67e22u32,
             "footer": {
-                "text": format!("BAF - {}", ingame_name),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": "BAF"
             },
             "timestamp": chrono::Utc::now().to_rfc3339()
         }]
@@ -1246,32 +1140,31 @@ pub async fn send_webhook_no_cookie(
     post_embed_with_content(webhook_url, ping.as_deref(), payload).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_auction_cancelled(
-    ingame_name: &str,
+    _ingame_name: &str,
     item_name: &str,
     starting_bid: u64,
+    auction_uuid: Option<&str>,
     purse: Option<u64>,
     remaining_listings: usize,
     webhook_url: &str,
 ) {
-    // Same tag resolution the flip webhooks use — `sanitize_item_name` derives a
-    // bogus tag for pets and reforged/starred gear, which coflnet answers with a
-    // 500 and Discord renders as a blank thumbnail.
-    let safe_item = resolve_icon_tag(item_name, None).await;
+    let safe_item = resolve_icon_tag(item_name, auction_uuid).await;
+    let description = format!(
+        "{}\nStarting bid **{} coins** • Listings left **{remaining_listings}**",
+        item_header(item_name, auction_uuid, false),
+        format_number(starting_bid as f64)
+    );
+
     let payload = serde_json::json!({
         "embeds": [{
             "title": "❌ Auction Cancelled",
-            "description": format!("**{}** • <t:{}:R>", item_name, now_unix()),
+            "description": description,
             "color": 0xe74c3cu32,
-            "fields": [
-                {"name": "💵 Starting Bid", "value": format!("```fix\n{} coins\n```", format_number(starting_bid as f64)), "inline": true},
-                {"name": "📋 Remaining Listings", "value": format!("```fix\n{}\n```", remaining_listings), "inline": true},
-            ],
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
             "footer": {
-                "text": format!("BAF • {}{}", ingame_name,
-                    purse.map(|p| format!(" • Purse: {} coins", format_purse(p))).unwrap_or_default()),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": trade_footer(purse, None, None)
             }
         }]
     });
@@ -1284,7 +1177,7 @@ pub async fn send_webhook_auction_cancelled(
 /// spawned "goodbye" notification races `process::exit` and normally loses, so
 /// this is the one webhook that must not be fire-and-forget.
 pub async fn send_webhook_session_killed(
-    ingame_name: &str,
+    _ingame_name: &str,
     purse: Option<u64>,
     uptime_secs: u64,
     webhook_url: &str,
@@ -1298,19 +1191,21 @@ pub async fn send_webhook_session_killed(
             format!("{}m", m)
         }
     };
+    let balance = purse
+        .map(|p| format!("{} coins", format_purse(p)))
+        .unwrap_or_else(|| "?".to_string());
+    let description = format!(
+        "Stopped from the web panel • <t:{}:R>\nUptime **{uptime}** • Purse **{balance}**",
+        now_unix()
+    );
+
     let payload = serde_json::json!({
         "embeds": [{
             "title": "🛑 Session Killed",
-            "description": format!("The bot was stopped from the web panel • <t:{}:R>", now_unix()),
+            "description": description,
             "color": 0xe74c3cu32,
-            "fields": [
-                {"name": "⏱️ Session Uptime", "value": format!("```fix\n{}\n```", uptime), "inline": true},
-                {"name": "💰 Purse", "value": format!("```fix\n{}\n```",
-                    purse.map(|p| format!("{} coins", format_purse(p))).unwrap_or_else(|| "?".to_string())), "inline": true},
-            ],
             "footer": {
-                "text": format!("BAF • {}", ingame_name),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": "BAF"
             }
         }]
     });
@@ -1328,7 +1223,7 @@ pub const DIVINE_PROFIT_THRESHOLD: u64 = 1_000_000_000;
 /// Also always sends an anonymized notification to the shared public channel.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_legendary_flip(
-    ingame_name: &str,
+    _ingame_name: &str,
     item_name: &str,
     price: u64,
     target: Option<u64>,
@@ -1343,13 +1238,12 @@ pub async fn send_webhook_legendary_flip(
     purchased_at_ms: Option<i64>,
     webhook_url: &str,
 ) {
-    let fields = build_purchase_fields(
+    let description = purchase_description(
+        item_name,
         price,
         target,
         Some(profit),
         buy_speed_ms,
-        via_bed,
-        finder,
         auction_uuid,
         received_at_ms,
         purchased_at_ms,
@@ -1358,14 +1252,11 @@ pub async fn send_webhook_legendary_flip(
     let payload = serde_json::json!({
         "embeds": [{
             "title": "🌟 Legendary Flip!",
-            "description": format!("**{}** • <t:{}:R>", item_name, now_unix()),
+            "description": description,
             "color": 0xFFD700u32,
-            "fields": fields,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
             "footer": {
-                "text": format!("BAF • {}{}", ingame_name,
-                    purse.map(|p| format!(" • Purse: {} coins", format_purse(p))).unwrap_or_default()),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": trade_footer(purse, finder, via_bed)
             }
         }]
     });
@@ -1380,7 +1271,7 @@ pub async fn send_webhook_legendary_flip(
 /// Also always sends an anonymized notification to the shared public channel.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_divine_flip(
-    ingame_name: &str,
+    _ingame_name: &str,
     item_name: &str,
     price: u64,
     target: Option<u64>,
@@ -1395,13 +1286,12 @@ pub async fn send_webhook_divine_flip(
     purchased_at_ms: Option<i64>,
     webhook_url: &str,
 ) {
-    let fields = build_purchase_fields(
+    let description = purchase_description(
+        item_name,
         price,
         target,
         Some(profit),
         buy_speed_ms,
-        via_bed,
-        finder,
         auction_uuid,
         received_at_ms,
         purchased_at_ms,
@@ -1410,14 +1300,11 @@ pub async fn send_webhook_divine_flip(
     let payload = serde_json::json!({
         "embeds": [{
             "title": "💎 Divine Flip!",
-            "description": format!("**{}** • <t:{}:R>", item_name, now_unix()),
+            "description": description,
             "color": 0x00FFFFu32,
-            "fields": fields,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
             "footer": {
-                "text": format!("BAF • {}{}", ingame_name,
-                    purse.map(|p| format!(" • Purse: {} coins", format_purse(p))).unwrap_or_default()),
-                "icon_url": format!("https://mc-heads.net/avatar/{}/32.png", ingame_name)
+                "text": trade_footer(purse, finder, via_bed)
             }
         }]
     });
@@ -1482,124 +1369,126 @@ pub async fn send_webhook_bazaar_flip_channel(
     post_relay(event_type, payload).await;
 }
 
-/// Build embed fields for purchase-style webhooks (purchase price, target, profit/ROI, buy speed, finder, auction link).
-/// Format an epoch-ms timestamp as `HH:MM:SS.mmm UTC` for embed fields.
+fn item_header(item: &str, auction: Option<&str>, referral: bool) -> String {
+    let mut line = format!("**{item}** • <t:{}:R>", now_unix());
+    if let Some(id) = auction.filter(|id| !id.is_empty()) {
+        let query = if referral { "?refId=9KKPN9" } else { "" };
+        line.push_str(&format!(
+            " • [Coflnet](https://sky.coflnet.com/auction/{id}{query})"
+        ));
+    }
+    line
+}
+
+fn signed_coins(value: i64) -> String {
+    format!("{} coins", signed_amount(value))
+}
+
+fn signed_amount(value: i64) -> String {
+    let sign = if value < 0 { "-" } else { "+" };
+    format!("{sign}{}", format_number(value.unsigned_abs() as f64))
+}
+
+fn redact_account(text: &str, name: &str) -> String {
+    if name.is_empty() {
+        return text.to_owned();
+    }
+    let pattern = format!(r"(?i)\b{}\b", regex::escape(name));
+    regex::Regex::new(&pattern)
+        .expect("escaped account name")
+        .replace_all(text, "[account]")
+        .into_owned()
+}
+
+fn trade_footer(purse: Option<u64>, finder: Option<&str>, via_bed: Option<bool>) -> String {
+    let mut footer = String::from("BAF");
+    if let Some(f) = finder.filter(|f| !f.is_empty()) {
+        // Convert COFL snake_case finder names to readable form
+        // e.g. "SNIPER_MEDIAN" → "Sniper Median"
+        let readable = f
+            .split('_')
+            .map(|w| {
+                let mut c = w.chars();
+                match c.next() {
+                    None => String::new(),
+                    Some(first) => {
+                        first.to_uppercase().collect::<String>() + &c.as_str().to_lowercase()
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        footer.push_str(&format!(" • {readable}"));
+    }
+    if let Some(bed) = via_bed {
+        footer.push_str(if bed { " • Bed" } else { " • Nugget" });
+    }
+    if let Some(balance) = purse {
+        footer.push_str(&format!(" • Purse: {} coins", format_purse(balance)));
+    }
+    footer
+}
+
+/// Format an epoch-ms timestamp as `HH:MM:SS.mmm` (UTC).
 fn format_ts_ms(epoch_ms: i64) -> String {
     match chrono::DateTime::from_timestamp_millis(epoch_ms) {
-        Some(dt) => dt.format("%H:%M:%S%.3f UTC").to_string(),
+        Some(dt) => dt.format("%H:%M:%S%.3f").to_string(),
         None => format!("{}ms", epoch_ms),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_purchase_fields(
+fn purchase_description(
+    item: &str,
     price: u64,
     target: Option<u64>,
     profit: Option<i64>,
     buy_speed_ms: Option<u64>,
-    via_bed: Option<bool>,
-    finder: Option<&str>,
     auction_uuid: Option<&str>,
     received_at_ms: Option<i64>,
     purchased_at_ms: Option<i64>,
-) -> Vec<serde_json::Value> {
-    let mut fields = vec![serde_json::json!({
-        "name": "💰 Purchase Price",
-        "value": format!("```fix\n{} coins\n```", format_number(price as f64)),
-        "inline": true
-    })];
-    if let Some(t) = target {
-        fields.push(serde_json::json!({
-            "name": "🎯 Target Price",
-            "value": format!("```fix\n{} coins\n```", format_number(t as f64)),
-            "inline": true
-        }));
-    }
-    if let Some(p) = profit {
-        let sign = if p >= 0 { "+" } else { "" };
-        let roi_str = if let Some(t) = target {
-            if t > 0 && price > 0 {
-                format!(" ({:.1}%)", (p as f64 / price as f64) * 100.0)
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-        fields.push(serde_json::json!({
-            "name": "📈 Expected Profit",
-            "value": format!("```diff\n{}{} coins{}\n```", sign, format_number(p as f64), roi_str),
-            "inline": true
-        }));
-    }
+) -> String {
+    let mut text = format!("**{item}** for `{}` coins", format_number(price as f64));
     if let Some(ms) = buy_speed_ms {
-        // Label how the buy resolved: a "Bed" flip waited out a grace period,
-        // a "Nugget" flip was instantly buyable.
-        let kind = match via_bed {
-            Some(true) => " (Bed)",
-            Some(false) => " (Nugget)",
-            None => "",
-        };
-        fields.push(serde_json::json!({
-            "name": "⚡ Buy Speed",
-            "value": format!("```\n{}ms{}\n```", ms, kind),
-            "inline": true
-        }));
+        text.push_str(&format!(" in `{ms}ms`"));
     }
-    if let Some(f) = finder {
-        if !f.is_empty() {
-            // Convert COFL snake_case finder names to readable form
-            // e.g. "SNIPER_MEDIAN" → "Sniper Median"
-            let readable = f
-                .split('_')
-                .map(|w| {
-                    let mut c = w.chars();
-                    match c.next() {
-                        None => String::new(),
-                        Some(first) => {
-                            first.to_uppercase().collect::<String>() + &c.as_str().to_lowercase()
-                        }
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            fields.push(serde_json::json!({
-                "name": "🔍 Finder",
-                "value": format!("```\n{}\n```", readable),
-                "inline": true
-            }));
+
+    let mut details = Vec::new();
+    if let Some(p) = profit {
+        let mut estimate = format!("Est. **{}**", signed_amount(p));
+        if price > 0 && target.is_some_and(|t| t > 0) {
+            estimate.push_str(&format!(" ({:.1}%)", p as f64 / price as f64 * 100.0));
         }
+        details.push(estimate);
     }
-    // Exact flip-pipeline timing: when the flip arrived over the COFL socket
-    // and when the purchase completed (escrow), both to the millisecond.
-    if let Some(r) = received_at_ms {
-        fields.push(serde_json::json!({
-            "name": "📥 Flip Received",
-            "value": format!("```\n{}\n```", format_ts_ms(r)),
-            "inline": true
-        }));
+    if let Some(t) = target {
+        details.push(format!("Target `{}`", format_number(t as f64)));
     }
-    if let Some(p) = purchased_at_ms {
-        let delta = received_at_ms
-            .filter(|r| p >= *r)
-            .map(|r| format!(" (+{}ms)", p - r))
-            .unwrap_or_default();
-        fields.push(serde_json::json!({
-            "name": "🛒 Purchased At",
-            "value": format!("```\n{}{}\n```", format_ts_ms(p), delta),
-            "inline": true
-        }));
+    if let Some(id) = auction_uuid.filter(|id| !id.is_empty()) {
+        details.push(format!(
+            "[Coflnet](https://sky.coflnet.com/auction/{id}?refId=9KKPN9)"
+        ));
     }
-    if let Some(uuid) = auction_uuid {
-        if !uuid.is_empty() {
-            fields.push(serde_json::json!({
-                "name": "🔗 Auction Link",
-                "value": format!("[View on Coflnet](https://sky.coflnet.com/auction/{}?refId=9KKPN9)", uuid),
-                "inline": false
-            }));
+    details.push(format!("<t:{}:R>", now_unix()));
+    text.push('\n');
+    text.push_str(&details.join(" • "));
+
+    match (received_at_ms, purchased_at_ms) {
+        (Some(r), Some(p)) => {
+            text.push_str(&format!(
+                "\n`{} → {} UTC`",
+                format_ts_ms(r),
+                format_ts_ms(p)
+            ));
+            if p >= r {
+                text.push_str(&format!(" (+{}ms)", p - r));
+            }
         }
+        (Some(r), None) => text.push_str(&format!("\nReceived `{} UTC`", format_ts_ms(r))),
+        (None, Some(p)) => text.push_str(&format!("\nPurchased `{} UTC`", format_ts_ms(p))),
+        _ => {}
     }
-    fields
+    text
 }
 
 /// Parsed ban information extracted from the debug-formatted disconnect reason.
@@ -1942,7 +1831,6 @@ pub fn should_notify_ban(ingame_name: &str, reason: &str) -> bool {
 }
 
 /// Send a periodic profit summary embed.
-/// Always uses the real IGN — this goes to the user's personal webhook.
 ///
 /// `ah_profit`/`bz_profit` are THEORETICAL: AH is accrued at purchase time
 /// (target − price − fee) and never revised, so it answers "what did the flips I
@@ -1952,7 +1840,7 @@ pub fn should_notify_ban(ingame_name: &str, reason: &str) -> bool {
 /// unsold. `None` means Coflnet has not answered yet this session (or the bot is
 /// finder-primary and there is no Coflnet to ask), and the field is omitted.
 pub async fn send_webhook_profit_summary(
-    ingame_name: &str,
+    _ingame_name: &str,
     ah_profit: i64,
     bz_profit: i64,
     realized_ah: Option<(i64, u64)>,
@@ -1967,41 +1855,28 @@ pub async fn send_webhook_profit_summary(
         0.0
     };
 
-    let mut fields = vec![
-        serde_json::json!({"name": "🏛️ Auction House Profit", "value": format!("```{}```", format_number(ah_profit as f64)), "inline": true}),
-        serde_json::json!({"name": "📦 Bazaar Profit", "value": format!("```{}```", format_number(bz_profit as f64)), "inline": true}),
-        serde_json::json!({"name": "💰 Total Profit", "value": format!("```{}```", format_number(total as f64)), "inline": false}),
-        serde_json::json!({"name": "⏱️ Profit per Hour", "value": format!("```{}```", format_number(per_hour)), "inline": true}),
-    ];
+    let mut description = format!(
+        "Estimated **{}** • **{}/h** • <t:{}:R>\nAH **{}** • Bazaar **{}**",
+        format_number(total as f64),
+        format_number(per_hour),
+        now_unix(),
+        format_number(ah_profit as f64),
+        format_number(bz_profit as f64)
+    );
     if let Some((realized, at)) = realized_ah {
-        // Realized total lands next to the theoretical one, plus the gap between
-        // them: a large negative gap means bought stock has not sold yet.
-        let unrealized = ah_profit - realized;
-        fields.push(serde_json::json!({
-            "name": "✅ Realized Profit (sold)",
-            "value": format!("```{}```", format_number(realized as f64)),
-            "inline": true
-        }));
-        fields.push(serde_json::json!({
-            "name": "📉 Still Unrealized",
-            "value": format!("```{}```", format_number(unrealized as f64)),
-            "inline": true
-        }));
-        fields.push(serde_json::json!({
-            "name": "🕒 Realized Updated",
-            "value": format!("<t:{}:R>", at),
-            "inline": true
-        }));
+        description.push_str(&format!(
+            "\nAH realized **{}** • Unrealized **{}**\nSales updated <t:{at}:R>",
+            format_number(realized as f64),
+            format_number((ah_profit - realized) as f64)
+        ));
     }
-
     let payload = serde_json::json!({
         "embeds": [{
             "title": "📊 Profit Summary",
-            "description": format!("<t:{}:R>", now_unix()),
+            "description": description,
             "color": 0x2ecc71u32,
-            "fields": fields,
             "footer": {
-                "text": format!("BAF • {} • Uptime: {}", ingame_name, format_duration(uptime_secs))
+                "text": format!("BAF • Uptime: {}", format_duration(uptime_secs))
             }
         }]
     });
@@ -2010,7 +1885,7 @@ pub async fn send_webhook_profit_summary(
 
 /// Send a webhook when the bot takes a human-like rest break.
 pub async fn send_webhook_rest_break_start(
-    ingame_name: &str,
+    _ingame_name: &str,
     break_duration_secs: u64,
     webhook_url: &str,
 ) {
@@ -2024,7 +1899,7 @@ pub async fn send_webhook_rest_break_start(
             ),
             "color": 0xf39c12u32,
             "footer": {
-                "text": format!("BAF • {}", ingame_name)
+                "text": "BAF"
             }
         }]
     });
@@ -2032,14 +1907,14 @@ pub async fn send_webhook_rest_break_start(
 }
 
 /// Send a webhook when the bot reconnects after a rest break.
-pub async fn send_webhook_rest_break_end(ingame_name: &str, webhook_url: &str) {
+pub async fn send_webhook_rest_break_end(_ingame_name: &str, webhook_url: &str) {
     let payload = serde_json::json!({
         "embeds": [{
             "title": "☀️ Break Over",
             "description": "Reconnecting and resuming operations.",
             "color": 0x2ecc71u32,
             "footer": {
-                "text": format!("BAF • {}", ingame_name)
+                "text": "BAF"
             }
         }]
     });
@@ -2047,7 +1922,7 @@ pub async fn send_webhook_rest_break_end(ingame_name: &str, webhook_url: &str) {
 }
 
 /// Send a webhook when the bot goes offline because SkyBlock is in maintenance.
-pub async fn send_webhook_maintenance_offline(ingame_name: &str, webhook_url: &str) {
+pub async fn send_webhook_maintenance_offline(_ingame_name: &str, webhook_url: &str) {
     let payload = serde_json::json!({
         "embeds": [{
             "title": "🛠️ SkyBlock Maintenance",
@@ -2055,7 +1930,7 @@ pub async fn send_webhook_maintenance_offline(ingame_name: &str, webhook_url: &s
                             watching status.hypixel.net, will reconnect when it is back.",
             "color": 0xf39c12u32,
             "footer": {
-                "text": format!("BAF • {}", ingame_name)
+                "text": "BAF"
             }
         }]
     });
@@ -2063,14 +1938,14 @@ pub async fn send_webhook_maintenance_offline(ingame_name: &str, webhook_url: &s
 }
 
 /// Send a webhook when a maintenance wait ends and the bot reconnects.
-pub async fn send_webhook_maintenance_over(ingame_name: &str, reason: &str, webhook_url: &str) {
+pub async fn send_webhook_maintenance_over(_ingame_name: &str, reason: &str, webhook_url: &str) {
     let payload = serde_json::json!({
         "embeds": [{
             "title": "✅ Maintenance Over",
             "description": format!("Reconnecting: {}.", reason),
             "color": 0x2ecc71u32,
             "footer": {
-                "text": format!("BAF • {}", ingame_name)
+                "text": "BAF"
             }
         }]
     });
@@ -2080,7 +1955,7 @@ pub async fn send_webhook_maintenance_over(ingame_name: &str, reason: &str, webh
 /// Send a webhook when a friend's island refuses the bot's visit (guest visits
 /// disabled). The `visitfriend` option is ignored for the rest of the session
 /// and the bot flips on its own island instead.
-pub async fn send_webhook_visit_refused(ingame_name: &str, friend: &str, webhook_url: &str) {
+pub async fn send_webhook_visit_refused(_ingame_name: &str, friend: &str, webhook_url: &str) {
     let payload = serde_json::json!({
         "embeds": [{
             "title": "🚪 Friend Island Unavailable",
@@ -2091,7 +1966,7 @@ pub async fn send_webhook_visit_refused(ingame_name: &str, friend: &str, webhook
             ),
             "color": 0xf39c12u32,
             "footer": {
-                "text": format!("BAF • {}", ingame_name)
+                "text": "BAF"
             }
         }]
     });
@@ -2101,8 +1976,50 @@ pub async fn send_webhook_visit_refused(ingame_name: &str, friend: &str, webhook
 #[cfg(test)]
 mod tests {
     use super::{
-        ban_age_secs, ban_identity, ban_is_recent, parse_ban_duration_secs, parse_ban_reason,
+        ban_age_secs, ban_identity, ban_is_recent, order_description, parse_ban_duration_secs,
+        parse_ban_reason, purchase_description, redact_account, trade_footer,
     };
+
+    #[test]
+    fn purchase_keeps_profit_link_and_both_timestamps() {
+        let text = purchase_description(
+            "Sword",
+            1000,
+            Some(1500),
+            Some(400),
+            Some(123),
+            Some("abc"),
+            Some(0),
+            Some(123),
+        );
+        assert!(text.contains("[Coflnet](https://sky.coflnet.com/auction/abc?refId=9KKPN9)"));
+        assert!(text.contains("**Sword** for `1.00K` coins in `123ms`"));
+        assert!(text.contains("Est. **+400** (40.0%) • Target `1.50K`"));
+        assert!(text.contains("`00:00:00.000 → 00:00:00.123 UTC` (+123ms)"));
+    }
+
+    #[test]
+    fn account_free_footer_and_mentions() {
+        assert_eq!(trade_footer(None, None, None), "BAF");
+        assert_eq!(
+            trade_footer(Some(1000), Some("BAF_FINDER"), Some(false)),
+            "BAF • Baf Finder • Nugget • Purse: 1.0k coins"
+        );
+        assert_eq!(
+            redact_account("Hello, Player_1!", "player_1"),
+            "Hello, [account]!"
+        );
+    }
+
+    #[test]
+    fn sparse_events_omit_missing_metrics() {
+        let text = purchase_description("Sword", 0, None, Some(-200), None, Some(""), None, None);
+        assert!(text.starts_with("**Sword** for `0` coins\nEst. **-200** • <t:"));
+        assert_eq!(
+            order_description("Item", None, None, None).lines().count(),
+            1
+        );
+    }
 
     #[test]
     fn parse_duration_handles_full_and_partial_tokens() {

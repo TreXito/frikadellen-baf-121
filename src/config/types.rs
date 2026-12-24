@@ -125,6 +125,13 @@ pub struct Config {
     #[serde(default)]
     pub finder_report_purse: bool,
 
+    /// Include the cached active-auction snapshot in the finder status frame
+    /// (purse report) so the finder can compute dynamic relisting prices and
+    /// send `relistInstructions` back. Only ever sent to finder sockets along
+    /// with the purse report. Default on.
+    #[serde(default = "default_true")]
+    pub finder_send_active_auctions: bool,
+
     /// In finder-only mode COFL never sends createAuction, so nothing lists the
     /// items the bot buys or reclaims from expired auctions. When enabled the
     /// bot uploads its inventory to the finder every minute and lists what the
@@ -658,6 +665,7 @@ impl Default for Config {
             finder_ws_url: None,
             finder_ws_token: None,
             finder_report_purse: false,
+            finder_send_active_auctions: true,
             finder_auto_list: true,
             // Auto-relist blocklist
             do_not_relist_ids: default_do_not_relist_ids(),

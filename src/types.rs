@@ -346,6 +346,22 @@ pub struct BazaarOrderTarget {
     pub price_per_unit: Option<f64>,
 }
 
+/// A finder-driven relist instruction: cancel the active listing at
+/// `old_starting_bid` and immediately list the returned item at
+/// `new_starting_bid`. Computation stays on the finder; the mod only executes
+/// the cancel and re-list through its normal AH flows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelistSpec {
+    pub item_name: String,
+    /// Price of the active listing to find in Manage Auctions. `0` means the
+    /// caller must resolve it from the active-auctions snapshot by name.
+    pub old_starting_bid: u64,
+    pub new_starting_bid: u64,
+    pub duration_hours: u64,
+    pub item_id: Option<String>,
+    pub priced_count: u32,
+}
+
 /// Types of commands
 #[derive(Debug, Clone)]
 pub enum CommandType {
@@ -413,6 +429,11 @@ pub enum CommandType {
         item_name: String,
         starting_bid: i64,
     },
+    /// Cancel an active auction and immediately re-list the returned item at a
+    /// new price (finder-driven dynamic relisting).
+    RelistAuction {
+        spec: RelistSpec,
+    },
     /// Sell entire inventory instantly via /bz → "Sell Inventory Now" (slot 47)
     /// → "Selling whole inventory" (slot 11).
     SellInventoryBz,
@@ -441,6 +462,7 @@ impl CommandType {
             CommandType::SwapProfile { .. } => "swapping profile",
             CommandType::AcceptTrade { .. } => "accepting trade",
             CommandType::CancelAuction { .. } => "cancelling auction",
+            CommandType::RelistAuction { .. } => "relisting auction",
             CommandType::SellInventoryBz => "selling inventory via bazaar",
             CommandType::GoToIsland => "returning to island",
         }
@@ -518,6 +540,104 @@ mod purchase_at_json_tests {
     }
 }
 
+/// Read a non-negative integer from a JSON number or numeric string.
+fn json_u64(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+        .or_else(|| {
+            value
+                .as_str()
+                .and_then(|s| s.trim().replace(',', "").parse::<u64>().ok())
+        })
+}
+
+fn first_json_u64(item: &serde_json::Value, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|key| item.get(*key).and_then(json_u64))
+        .filter(|v| *v > 0)
+}
+
+/// Parse one item from a finder `relistInstructions` message.
+///
+/// Accepted shape (the canonical finder protocol):
+/// `{"name": "...", "oldStartingBid": 100, "listAt": 90, "count": 1, "id": "..."}`
+/// For convenience `startingBid`/`starting_bid` is accepted as the old price
+/// when a new price is present in `listAt`/`newStartingBid`.
+pub fn parse_relist_instruction(
+    item: &serde_json::Value,
+    default_duration_hours: u64,
+) -> Option<RelistSpec> {
+    let raw_name = item
+        .get("name")
+        .or_else(|| item.get("itemName"))
+        .or_else(|| item.get("item_name"))
+        .and_then(|v| v.as_str())?
+        .trim();
+    if raw_name.is_empty() {
+        return None;
+    }
+    let item_name = crate::utils::remove_minecraft_colors(raw_name)
+        .trim()
+        .to_string();
+    if item_name.is_empty() {
+        return None;
+    }
+    let new_starting_bid = first_json_u64(
+        item,
+        &[
+            "listAt",
+            "list_at",
+            "newStartingBid",
+            "new_starting_bid",
+            "newListAt",
+            "new_list_at",
+            "relistAt",
+            "relist_at",
+            "newPrice",
+            "targetPrice",
+        ],
+    )?;
+    // `startingBid`/`starting_bid` is the active listing price only alongside a
+    // distinct new-price field; when the new price itself came from listAt it
+    // unambiguously names the old listing.
+    let old_starting_bid = first_json_u64(
+        item,
+        &[
+            "oldStartingBid",
+            "old_starting_bid",
+            "currentStartingBid",
+            "current_starting_bid",
+            "oldListAt",
+            "old_list_at",
+            "oldPrice",
+            "currentPrice",
+            "startingBid",
+            "starting_bid",
+        ],
+    )
+    .unwrap_or(0);
+    let duration_hours = first_json_u64(item, &["durationHours", "duration_hours", "duration"])
+        .unwrap_or(default_duration_hours)
+        .clamp(1, 168);
+    let item_id = item
+        .get("id")
+        .or_else(|| item.get("itemId"))
+        .or_else(|| item.get("item_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(RelistSpec {
+        item_name,
+        old_starting_bid,
+        new_starting_bid,
+        duration_hours,
+        item_id,
+        priced_count: list_instruction_count(item),
+    })
+}
+
 /// Stack size a finder `listInstructions` item was priced for. The finder
 /// prices the whole held stack and sends it as `count`; older finders omit it,
 /// which means the price is for one item.
@@ -548,5 +668,55 @@ mod list_instruction_count_tests {
         assert_eq!(list_instruction_count(&json!({"listAt": 5})), 1);
         assert_eq!(list_instruction_count(&json!({"count": 0})), 1);
         assert_eq!(list_instruction_count(&json!({"count": "32"})), 1);
+    }
+}
+
+#[cfg(test)]
+mod relist_instruction_tests {
+    use super::parse_relist_instruction;
+    use serde_json::json;
+
+    #[test]
+    fn parses_canonical_relist_instruction() {
+        let spec = parse_relist_instruction(
+            &json!({
+                "name": "§6Hyperion",
+                "id": "HYPERION",
+                "oldStartingBid": 100_000_000u64,
+                "listAt": 95_000_000u64,
+                "count": 1,
+                "durationHours": 12
+            }),
+            24,
+        )
+        .expect("spec");
+        assert_eq!(spec.item_name, "Hyperion");
+        assert_eq!(spec.old_starting_bid, 100_000_000);
+        assert_eq!(spec.new_starting_bid, 95_000_000);
+        assert_eq!(spec.duration_hours, 12);
+        assert_eq!(spec.item_id.as_deref(), Some("HYPERION"));
+        assert_eq!(spec.priced_count, 1);
+    }
+
+    #[test]
+    fn starting_bid_alongside_list_at_is_the_old_price() {
+        let spec = parse_relist_instruction(
+            &json!({
+                "name": "Some Item",
+                "startingBid": 50_000_000u64,
+                "listAt": 47_500_000u64
+            }),
+            24,
+        )
+        .expect("spec");
+        assert_eq!(spec.old_starting_bid, 50_000_000);
+        assert_eq!(spec.new_starting_bid, 47_500_000);
+        assert_eq!(spec.duration_hours, 24);
+    }
+
+    #[test]
+    fn missing_new_price_is_rejected() {
+        assert!(parse_relist_instruction(&json!({"name": "X", "startingBid": 5}), 24).is_none());
+        assert!(parse_relist_instruction(&json!({"listAt": 5}), 24).is_none());
     }
 }
