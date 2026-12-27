@@ -5,7 +5,7 @@ use serde_json::Value as JsonValue;
 use std::sync::Arc;
 use tracing::{debug, info};
 
-use crate::types::WindowType;
+use crate::types::{BotState, WindowType};
 
 /// Compiled once and reused: stripping Minecraft color codes runs on every
 /// chat line (and several times per line), so recompiling the regex per call
@@ -32,6 +32,10 @@ pub struct BotEventHandlers {
     /// "An exception occurred in your connection", routed the bot to Limbo, and
     /// Watchdog issued a 30-day ban (#01E34397) for an impossible action.
     last_window_id: Arc<RwLock<u8>>,
+    /// Bot state shown in the web "Game View" cache, shared with BotClient.
+    bot_state: Arc<RwLock<BotState>>,
+    /// Cached window JSON served by /api/game-view, shared with BotClient.
+    cached_window_json: Arc<RwLock<Option<String>>>,
     /// Regex for Coflnet chat messages
     #[allow(dead_code)]
     cofl_chat_regex: Regex,
@@ -47,11 +51,29 @@ impl BotEventHandlers {
     /// `BotClient`/`BotClientState`.  Always use this on the real bot: the click
     /// guards read that cell, so it must be the one this type clears on close.
     pub fn with_shared_window_id(last_window_id: Arc<RwLock<u8>>) -> Self {
+        Self::with_shared_state(
+            last_window_id,
+            Arc::new(RwLock::new(BotState::GracePeriod)),
+            Arc::new(RwLock::new(None)),
+        )
+    }
+
+    /// Create event handlers that also share the bot state and web Game View
+    /// cache with the owning BotClient/BotClientState, so any window close
+    /// (including a raw close the server never echoes) immediately clears the
+    /// cached window instead of leaving /api/game-view showing a dead GUI.
+    pub fn with_shared_state(
+        last_window_id: Arc<RwLock<u8>>,
+        bot_state: Arc<RwLock<BotState>>,
+        cached_window_json: Arc<RwLock<Option<String>>>,
+    ) -> Self {
         Self {
             current_window_title: Arc::new(RwLock::new(None)),
             current_window_type: Arc::new(RwLock::new(None)),
             current_window_id: Arc::new(RwLock::new(None)),
             last_window_id,
+            bot_state,
+            cached_window_json,
             cofl_chat_regex: Regex::new(r"\[Chat\]").unwrap(),
         }
     }
@@ -106,6 +128,29 @@ impl BotEventHandlers {
         // `click_window_slot` stale-guard able to refuse a click into a container
         // that has already been destroyed.
         *last_id = 0;
+        // Write the closed snapshot under the same locks so a concurrent open
+        // cannot have its fresh cache overwritten by this clear.
+        self.write_closed_window_cache();
+    }
+
+    /// Replace the cached web Game View snapshot with a closed-window record.
+    ///
+    /// Hypixel does not reliably send ClientboundContainerClose after our raw
+    /// close packet, so the ContainerClose handler's cache rebuild may never
+    /// run. Without this the panel kept showing the last Manage Auctions GUI
+    /// (and its old botState) long after the bot had closed it and gone Idle.
+    fn write_closed_window_cache(&self) {
+        let bot_state = format!("{:?}", *self.bot_state.read());
+        let json = serde_json::json!({
+            "open": false,
+            "botState": bot_state,
+            "windowId": null,
+            "title": null,
+            "slots": [],
+        });
+        if let Ok(s) = serde_json::to_string(&json) {
+            *self.cached_window_json.write() = Some(s);
+        }
     }
 
     /// Atomically claim the close of `window_id`.
@@ -132,6 +177,7 @@ impl BotEventHandlers {
         *tracked_title = None;
         *tracked_type = None;
         *last_id = 0;
+        self.write_closed_window_cache();
         true
     }
 
@@ -652,5 +698,71 @@ mod tests {
         assert_eq!(handlers.current_window_title(), None);
         assert!(handlers.current_window_type().is_none());
         assert_eq!(*last_window_id.read(), 0);
+    }
+
+    #[tokio::test]
+    async fn clearing_window_tracking_clears_the_web_game_view_cache() {
+        let last_window_id = Arc::new(RwLock::new(0u8));
+        let bot_state = Arc::new(RwLock::new(BotState::ClaimingSold));
+        let cached = Arc::new(RwLock::new(None));
+        let handlers =
+            BotEventHandlers::with_shared_state(last_window_id, bot_state.clone(), cached.clone());
+        handlers
+            .handle_window_open(61, "Generic9x5", "Manage Auctions")
+            .await;
+        *cached.write() = Some(
+            serde_json::json!({
+                "open": true,
+                "botState": "ClaimingSold",
+                "windowId": 61,
+                "title": "Manage Auctions",
+                "slotCount": 81,
+                "slots": [{"slot": 10, "displayName": "Ancient Final Destination Chestplate"}],
+            })
+            .to_string(),
+        );
+
+        *bot_state.write() = BotState::Idle;
+        handlers.clear_window_tracking();
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(cached.read().as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["open"], false);
+        assert_eq!(parsed["botState"], "Idle");
+        assert_eq!(parsed["windowId"], serde_json::Value::Null);
+        assert_eq!(parsed["title"], serde_json::Value::Null);
+        assert_eq!(parsed["slots"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn claim_window_close_only_clears_cache_when_it_wins() {
+        let last_window_id = Arc::new(RwLock::new(0u8));
+        let bot_state = Arc::new(RwLock::new(BotState::ClaimingSold));
+        let cached = Arc::new(RwLock::new(None));
+        let handlers =
+            BotEventHandlers::with_shared_state(last_window_id, bot_state.clone(), cached.clone());
+        handlers
+            .handle_window_open(61, "Generic9x5", "Manage Auctions")
+            .await;
+        let open_json = serde_json::json!({
+            "open": true,
+            "botState": "ClaimingSold",
+            "windowId": 61,
+            "title": "Manage Auctions",
+            "slots": [],
+        })
+        .to_string();
+        *cached.write() = Some(open_json.clone());
+
+        // A close for a different window must leave both tracking and cache alone.
+        assert!(!handlers.claim_window_close(62));
+        assert_eq!(cached.read().as_deref(), Some(open_json.as_str()));
+
+        *bot_state.write() = BotState::Idle;
+        assert!(handlers.claim_window_close(61));
+        let parsed: serde_json::Value =
+            serde_json::from_str(cached.read().as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["open"], false);
+        assert_eq!(parsed["botState"], "Idle");
     }
 }

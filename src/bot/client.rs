@@ -1150,15 +1150,21 @@ impl BotClient {
     pub fn new() -> Self {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (command_tx, command_rx) = mpsc::unbounded_channel();
-        // One cell, shared with the handlers, so a window close clears it. See
-        // `BotEventHandlers::last_window_id`.
+        // The window id, bot state and web Game View cache are shared with the
+        // handlers so any close (even one the server never echoes) clears them.
         let last_window_id = Arc::new(RwLock::new(0u8));
+        let state = Arc::new(RwLock::new(BotState::GracePeriod));
+        let cached_window_json = Arc::new(RwLock::new(None));
 
         Self {
-            state: Arc::new(RwLock::new(BotState::GracePeriod)),
+            state: state.clone(),
             action_counter: Arc::new(RwLock::new(1)),
             last_window_id: last_window_id.clone(),
-            handlers: Arc::new(BotEventHandlers::with_shared_window_id(last_window_id)),
+            handlers: Arc::new(BotEventHandlers::with_shared_state(
+                last_window_id,
+                state,
+                cached_window_json.clone(),
+            )),
             event_tx,
             event_rx: Arc::new(tokio::sync::Mutex::new(event_rx)),
             command_tx,
@@ -1191,7 +1197,7 @@ impl BotClient {
             bin_view_open_time: Arc::new(RwLock::new(None)),
             bazaar_flips_paused: Arc::new(AtomicBool::new(false)),
             chat_batch_buffer: Arc::new(RwLock::new(Vec::new())),
-            cached_window_json: Arc::new(RwLock::new(None)),
+            cached_window_json,
             inventory_full: Arc::new(AtomicBool::new(false)),
             cached_empty_player_slots: Arc::new(std::sync::atomic::AtomicU8::new(36)),
             command_queue: Arc::new(RwLock::new(None)),
@@ -1585,8 +1591,28 @@ impl BotClient {
     }
 
     /// Get the cached GUI window JSON for the web panel "Game View" tab.
+    ///
+    /// The cached snapshot can be slightly behind a state transition (e.g. the
+    /// claim flow closes the window and then drops to Idle), so stamp the live
+    /// bot state onto it instead of serving the state from when it was cached.
     pub fn get_cached_window_json(&self) -> Option<String> {
-        self.cached_window_json.read().clone()
+        let cached = self.cached_window_json.read().clone();
+        let live_state = format!("{:?}", *self.state.read());
+        match cached {
+            Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(mut value) => {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert(
+                            "botState".to_string(),
+                            serde_json::Value::String(live_state),
+                        );
+                    }
+                    Some(value.to_string())
+                }
+                Err(_) => Some(raw),
+            },
+            None => None,
+        }
     }
 
     /// Return the last cached "My Auctions" JSON, extracted from the in-game
@@ -2223,10 +2249,14 @@ impl Default for BotClientState {
         // Shared with the handlers so a window close clears it. See
         // `BotEventHandlers::last_window_id`.
         let last_window_id = Arc::new(RwLock::new(0u8));
+        let bot_state = Arc::new(RwLock::new(BotState::GracePeriod));
+        let cached_window_json = Arc::new(RwLock::new(None));
         Self {
-            bot_state: Arc::new(RwLock::new(BotState::GracePeriod)),
-            handlers: Arc::new(BotEventHandlers::with_shared_window_id(
+            bot_state: bot_state.clone(),
+            handlers: Arc::new(BotEventHandlers::with_shared_state(
                 last_window_id.clone(),
+                bot_state,
+                cached_window_json.clone(),
             )),
             event_tx,
             action_counter: Arc::new(RwLock::new(1)),
@@ -2307,7 +2337,7 @@ impl Default for BotClientState {
             manage_orders_deadline: Arc::new(RwLock::new(None)),
             bazaar_flips_paused: Arc::new(AtomicBool::new(false)),
             chat_batch_buffer: Arc::new(RwLock::new(Vec::new())),
-            cached_window_json: Arc::new(RwLock::new(None)),
+            cached_window_json,
             window_cache_rebuild_scheduled: Arc::new(AtomicBool::new(false)),
             inventory_cache_rebuild_scheduled: Arc::new(AtomicBool::new(false)),
             command_queue: Arc::new(RwLock::new(None)),
@@ -12764,5 +12794,54 @@ mod tests {
         ));
         assert!(pending_purchase_names_match("Hyperion", "Heroic Hyperion"));
         assert!(!pending_purchase_names_match("Hyperion", "Terminator"));
+    }
+
+    #[tokio::test]
+    async fn test_game_view_cache_reports_closed_window_and_live_state() {
+        let client = BotClient::new();
+        client
+            .handlers
+            .handle_window_open(61, "Generic9x5", "Manage Auctions")
+            .await;
+        *client.cached_window_json.write() = Some(
+            serde_json::json!({
+                "open": true,
+                "botState": "ClaimingSold",
+                "windowId": 61,
+                "title": "Manage Auctions",
+                "slots": [{"slot": 10}],
+            })
+            .to_string(),
+        );
+        *client.state.write() = BotState::Idle;
+        client.handlers.clear_window_tracking();
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(client.get_cached_window_json().as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["open"], false);
+        assert_eq!(parsed["title"], serde_json::Value::Null);
+        assert_eq!(parsed["botState"], "Idle");
+
+        // Even a cached open window must show the live state, not the state
+        // from when the snapshot was taken.
+        client
+            .handlers
+            .handle_window_open(62, "Generic9x5", "Manage Auctions")
+            .await;
+        *client.state.write() = BotState::Idle;
+        *client.cached_window_json.write() = Some(
+            serde_json::json!({
+                "open": true,
+                "botState": "ClaimingSold",
+                "windowId": 62,
+                "title": "Manage Auctions",
+                "slots": [],
+            })
+            .to_string(),
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(client.get_cached_window_json().as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["open"], true);
+        assert_eq!(parsed["botState"], "Idle");
     }
 }
