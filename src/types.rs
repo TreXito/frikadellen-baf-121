@@ -649,6 +649,44 @@ pub fn list_instruction_count(item: &serde_json::Value) -> u32 {
         .unwrap_or(1)
 }
 
+/// Per-listing duration from a finder `listInstructions` item, falling back to
+/// the configured static duration. Clamped to Hypixel's 1..168h range.
+pub fn list_instruction_duration(item: &serde_json::Value, default_hours: u64) -> u64 {
+    item.get("durationHours")
+        .or_else(|| item.get("duration_hours"))
+        .or_else(|| item.get("duration"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_f64().filter(|f| *f >= 1.0).map(|f| f as u64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .unwrap_or(default_hours)
+        .clamp(1, 168)
+}
+
+#[cfg(test)]
+mod list_instruction_duration_tests {
+    use super::list_instruction_duration;
+    use serde_json::json;
+
+    #[test]
+    fn reads_dynamic_duration_and_falls_back() {
+        assert_eq!(
+            list_instruction_duration(&json!({"durationHours": 2}), 6),
+            2
+        );
+        assert_eq!(
+            list_instruction_duration(&json!({"durationHours": "24"}), 6),
+            24
+        );
+        assert_eq!(
+            list_instruction_duration(&json!({"duration_hours": 0}), 6),
+            1
+        );
+        assert_eq!(list_instruction_duration(&json!({}), 6), 6);
+    }
+}
+
 #[cfg(test)]
 mod list_instruction_count_tests {
     use super::list_instruction_count;
