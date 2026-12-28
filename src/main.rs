@@ -5881,7 +5881,7 @@ async fn main() -> Result<()> {
                             print_mc_chat("§f[§4BAF§f]: §a--- Listing now ---");
                         }
                         let queue_clone = command_queue_clone.clone();
-                        let dur = config_clone.auction_duration_hours;
+                        let default_dur = config_clone.auction_duration_hours;
                         for it in items {
                             let name = match it.get("name").and_then(|x| x.as_str()) {
                                 Some(n) => n.to_string(),
@@ -5907,7 +5907,11 @@ async fn main() -> Result<()> {
                                 frikadellen_baf::types::CommandType::SellToAuction {
                                     item_name: clean,
                                     starting_bid: list_at,
-                                    duration_hours: dur,
+                                    duration_hours:
+                                        frikadellen_baf::types::list_instruction_duration(
+                                            it,
+                                            default_dur,
+                                        ),
                                     item_slot: None,
                                     item_id: None,
                                     priced_count: frikadellen_baf::types::list_instruction_count(
@@ -7805,7 +7809,7 @@ async fn main() -> Result<()> {
                 let token = config.finder_ws_token.clone().unwrap_or_default();
                 let bc = bot_client.clone();
                 let queue = command_queue.clone();
-                let dur = config.auction_duration_hours;
+                let default_dur = config.auction_duration_hours;
                 let config_relist = config.clone();
                 let force_notify = force_list_notify.clone();
                 let flip_tracker_list = flip_tracker.clone();
@@ -7959,7 +7963,10 @@ async fn main() -> Result<()> {
                                                     frikadellen_baf::types::CommandType::SellToAuction {
                                                         item_name: clean.clone(),
                                                         starting_bid: list_at,
-                                                        duration_hours: dur,
+                                                        duration_hours: frikadellen_baf::types::list_instruction_duration(
+                                                            it,
+                                                            default_dur,
+                                                        ),
                                                         item_slot: None,
                                                         item_id: None,
                                                         priced_count: frikadellen_baf::types::list_instruction_count(it),
