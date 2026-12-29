@@ -173,10 +173,15 @@ fn current_skyblock_area(lines: &[String]) -> Option<String> {
 /// Private-island area names Hypixel shows on the sidebar: own island, a
 /// friend's island ("⏣ <name>'s Island"), a co-op island, or a garden.
 fn is_private_island_area(area: &str) -> bool {
-    area.contains("Island")
-        || area.contains("Garden")
-        || area.contains("Co-op")
-        || area.contains("Coop")
+    matches!(
+        area,
+        "Island" | "Private Island" | "Your Island" | "Garden" | "The Garden" | "Co-op" | "Coop"
+    ) || area.split_once("'s ").is_some_and(|(_, place)| {
+        matches!(
+            place,
+            "Island" | "Garden" | "Co-op" | "Coop" | "Co-op Island"
+        )
+    })
 }
 
 /// The sidebar says the bot is home: its own island, or any private island
@@ -198,12 +203,17 @@ enum IslandRoute<'a> {
     PlaySkyblock,
 }
 
-/// `area` is the sidebar's ⏣ area, `None` outside SkyBlock. `island_miss`: the
-/// previous round's /is from that area did not reach the island, so the sidebar
-/// may be stale (limbo keeps the last one) and a real rejoin is needed.
-fn island_guard_route(area: Option<&str>, island_miss: bool) -> IslandRoute<'_> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IslandTarget {
+    Friend,
+    Own,
+}
+
+/// Only a failed /is suggests a stale sidebar in limbo. A failed
+/// /visit still leaves /is available even if chat already disabled visits.
+fn island_guard_route(area: Option<&str>, missed: Option<IslandTarget>) -> IslandRoute<'_> {
     match area {
-        Some(a) if !island_miss => IslandRoute::IslandCommand(a),
+        Some(a) if missed != Some(IslandTarget::Own) => IslandRoute::IslandCommand(a),
         _ => IslandRoute::PlaySkyblock,
     }
 }
@@ -6992,7 +7002,7 @@ async fn main() -> Result<()> {
             // Consecutive guard rounds that did not end at home (drives backoff).
             let mut consecutive_rejoin_attempts: u32 = 0;
             // A /is sent from inside SkyBlock that did not land on the island.
-            let mut island_miss = false;
+            let mut island_miss = None;
             // Consecutive /play sb attempts that never reached SkyBlock.
             let mut transfer_stalls: u32 = 0;
 
@@ -7035,7 +7045,7 @@ async fn main() -> Result<()> {
 
                 if sidebar_shows_home(&lines) {
                     consecutive_rejoin_attempts = 0;
-                    island_miss = false;
+                    island_miss = None;
                     transfer_stalls = 0;
                     continue;
                 }
@@ -7079,27 +7089,6 @@ async fn main() -> Result<()> {
                     }
                 }
 
-                // If the last attempt to reach the friend's island missed, do
-                // NOT bounce through /lobby → /play sb (the SkyBlock Hub): that
-                // lands in the Hub again and repeats forever. Fall back to our
-                // own island for this session instead; /is works from the Hub.
-                if island_miss && frikadellen_baf::visitfriend::active_friend().is_some() {
-                    if let Some(friend) = frikadellen_baf::visitfriend::active_friend() {
-                        warn!(
-                            "[AFKHandler] Could not reach {}'s island — falling back to our own island for this session",
-                            friend
-                        );
-                        frikadellen_baf::visitfriend::disable_for_session();
-                        let baf_msg = format!(
-                            "§f[§4BAF§f]: §eCould not reach {}'s island — flipping on our own island this session",
-                            friend
-                        );
-                        print_mc_chat(&baf_msg);
-                        let _ = chat_tx_island.send(baf_msg);
-                    }
-                    island_miss = false;
-                }
-
                 let lines = bot_client_island.get_scoreboard_lines();
                 match island_guard_route(current_skyblock_area(&lines).as_deref(), island_miss) {
                     IslandRoute::IslandCommand(area) => {
@@ -7115,18 +7104,41 @@ async fn main() -> Result<()> {
                             "[AFKHandler] In SkyBlock ({}) but off island — sending /is",
                             area
                         );
+                        // Chat may disable visits while we wait. Remember which
+                        // destination failed before deciding to leave SkyBlock.
+                        let target = if frikadellen_baf::visitfriend::active_friend().is_some() {
+                            IslandTarget::Friend
+                        } else {
+                            IslandTarget::Own
+                        };
                         command_queue_island.enqueue(
                             CommandType::GoToIsland,
                             CommandPriority::High,
                             false,
                         );
                         sleep(Duration::from_secs(15)).await;
-                        island_miss =
-                            !sidebar_shows_home(&bot_client_island.get_scoreboard_lines())
-                                && bot_client_island.state() == BotState::Idle;
+                        let missed = !sidebar_shows_home(&bot_client_island.get_scoreboard_lines())
+                            && bot_client_island.state() == BotState::Idle;
+                        island_miss = missed.then_some(target);
+                        if island_miss == Some(IslandTarget::Friend) {
+                            if let Some(friend) = frikadellen_baf::visitfriend::active_friend() {
+                                frikadellen_baf::visitfriend::disable_for_session();
+                                let msg = format!(
+                                    "§f[§4BAF§f]: §eCould not reach {}'s island, returning to our own island this session",
+                                    friend
+                                );
+                                print_mc_chat(&msg);
+                                let _ = chat_tx_island.send(msg);
+                                command_queue_island.enqueue(
+                                    CommandType::GoToIsland,
+                                    CommandPriority::High,
+                                    false,
+                                );
+                            }
+                        }
                     }
                     IslandRoute::PlaySkyblock => {
-                        island_miss = false;
+                        island_miss = None;
                         if transfer_stalls >= TRANSFER_STALL_RESTART_AFTER {
                             let baf_msg = format!(
                                 "§f[§4BAF§f]: §c/play sb stalled {} times — restarting for a fresh login",
@@ -8067,7 +8079,7 @@ mod tests {
         parse_name_mention, parse_short_number, restore_flip_tracker, save_flip_tracker,
         secs_since_activity, should_drop_bazaar_command_during_ah_pause,
         should_enqueue_periodic_auction_claim, sidebar_shows_home, skyblock_in_maintenance,
-        FlipTrackerMap, IslandRoute, MAX_TRACKED_FLIP_AGE_SECS,
+        FlipTrackerMap, IslandRoute, IslandTarget, MAX_TRACKED_FLIP_AGE_SECS,
     };
     use frikadellen_baf::types::{BotState, CommandType};
 
@@ -8097,7 +8109,7 @@ mod tests {
         ];
         assert_eq!(current_skyblock_area(&hub), Some("Village".to_string()));
         assert_eq!(
-            island_guard_route(current_skyblock_area(&hub).as_deref(), false),
+            island_guard_route(current_skyblock_area(&hub).as_deref(), None),
             IslandRoute::IslandCommand("Village")
         );
         let island = vec![" \u{e067} Your Island".to_string()];
@@ -8124,15 +8136,19 @@ mod tests {
     fn island_guard_sends_is_only_from_inside_skyblock() {
         // In the Hub after an evacuation: a plain /is, no server hop.
         assert_eq!(
-            island_guard_route(Some("Hub"), false),
+            island_guard_route(Some("Hub"), None),
+            IslandRoute::IslandCommand("Hub")
+        );
+        assert_eq!(
+            island_guard_route(Some("Hub"), Some(IslandTarget::Friend)),
             IslandRoute::IslandCommand("Hub")
         );
         // Main lobby or limbo: no ⏣ area, so rejoin SkyBlock first.
-        assert_eq!(island_guard_route(None, false), IslandRoute::PlaySkyblock);
+        assert_eq!(island_guard_route(None, None), IslandRoute::PlaySkyblock);
         // The last /is from "Hub" did not land (stale sidebar): rejoin instead
         // of sending /is again.
         assert_eq!(
-            island_guard_route(Some("Hub"), true),
+            island_guard_route(Some("Hub"), Some(IslandTarget::Own)),
             IslandRoute::PlaySkyblock
         );
     }
@@ -8146,6 +8162,8 @@ mod tests {
         assert!(is_private_island_area("Garden"));
         assert!(!is_private_island_area("Hub"));
         assert!(!is_private_island_area("Village"));
+        assert!(!is_private_island_area("Garden House"));
+        assert!(!is_private_island_area("The Farming Islands"));
         let hub = vec!["SKYBLOCK".to_string(), " ⏣ Hub".to_string()];
         assert!(!sidebar_shows_home(&hub));
         let lobby = vec!["Rank: Default".to_string(), "Achievements: 0".to_string()];

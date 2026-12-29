@@ -3,12 +3,12 @@
 //!
 //! When `visitfriend` names a friend's IGN, every place that would send the bot
 //! to its OWN island (`/is`) instead sends it to that friend's island via
-//! `/visit <friend>` followed by a click on slot 11 (the "Visit player island"
-//! ender-eye in the visit GUI). The friend's island becomes the bot's default
+//! `/visit <friend>` followed by a click on the "Visit player island"
+//! ender-eye in the visit GUI. The friend's island becomes the bot's default
 //! "home" so the AFK / stall guards return it there rather than teleporting it
 //! back to its own island.
 //!
-//! If the friend has guest visits disabled, Hypixel answers the slot-11 click
+//! If the friend has guest visits disabled, Hypixel answers the visit click
 //! with "Couldn't warp you!" / "This island doesn't allow everyone to guest!".
 //! In that case the feature is disabled for the rest of the session (the bot
 //! flips on its own island instead) and a webhook is sent.
@@ -81,6 +81,10 @@ pub fn disable_for_session() {
 /// as off-home and bounced it through `/lobby` → `/play sb` (the SkyBlock Hub)
 /// in a loop instead of falling back to its own island.
 pub fn is_visit_failure_message(clean: &str) -> bool {
+    // A player quoting a refusal in public or private chat is not a warp failure.
+    if clean.contains(": ") && !clean.starts_with("Couldn't warp") {
+        return false;
+    }
     let message = clean.to_lowercase();
     const PHRASES: &[&str] = &[
         "doesn't allow everyone to guest",
@@ -97,7 +101,9 @@ pub fn is_visit_failure_message(clean: &str) -> bool {
         "unable to visit",
         "failed to visit",
         "visit failed",
-        "permission to visit",
+        "no permission to visit",
+        "don't have permission to visit",
+        "do not have permission to visit",
         "not on their island",
         "isn't on their island",
         "not on their private island",
@@ -193,6 +199,8 @@ mod tests {
             "BIN Auction started for Hyperion!",
             "Welcome to Hypixel SkyBlock!",
             "Your island is now open to visitors!",
+            "Bob: This island is full!",
+            "You have permission to visit this island!",
         ] {
             assert!(!is_visit_failure_message(line), "false positive: {line}");
         }

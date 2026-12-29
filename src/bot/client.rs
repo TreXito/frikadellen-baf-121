@@ -53,10 +53,6 @@ const ISLAND_TELEPORT_DELAY_SECS: u64 = 2;
 /// Wait time for island teleport to complete
 const TELEPORT_COMPLETION_WAIT_SECS: u64 = 3;
 
-/// Slot of the "Visit player island" ender-eye in the `/visit <player>` GUI.
-/// Confirmed from a SlotLogger trace: `Slot: 11 | Item: Visit player island`.
-const VISIT_ISLAND_SLOT: i16 = 11;
-
 /// How long to wait for the `/visit` GUI to open before giving up on it.
 const VISIT_GUI_OPEN_WAIT_MS: u64 = 3000;
 /// How long to wait after the visit GUI opens for its slots to populate.
@@ -76,7 +72,7 @@ fn visit_island_slot_from_slots(slots: &[azalea_inventory::ItemStack]) -> Option
     for (i, item) in slots.iter().enumerate() {
         if let Some(display) = get_item_display_name_from_slot(item) {
             let lower = remove_mc_colors(&display).to_lowercase();
-            if lower.contains("visit") && (lower.contains("island") || lower.contains("garden")) {
+            if lower.starts_with("visit ") && lower.contains("island") {
                 return Some(i);
             }
         }
@@ -88,7 +84,7 @@ fn visit_island_slot_from_slots(slots: &[azalea_inventory::ItemStack]) -> Option
 
 /// Send the bot to its "home" island. When `visitfriend` is active this is the
 /// configured friend's island — `/visit <friend>` then a click on the
-/// "Visit player island" ender-eye (located by name, falling back to slot 11).
+/// "Visit player island" ender-eye.
 /// Otherwise it is the bot's own island via `/is`. Returns once the navigation
 /// input has been sent; the caller waits for the teleport to complete. A friend
 /// that refuses the visit answers the click with a chat line that `main.rs`
@@ -108,44 +104,48 @@ async fn go_to_island(bot: &Client, last_window_id: &Arc<RwLock<u8>>) {
             // friend visit never happened.
             let open_deadline = tokio::time::Instant::now()
                 + tokio::time::Duration::from_millis(VISIT_GUI_OPEN_WAIT_MS);
-            while *last_window_id.read() == 0 {
+            let wid = loop {
+                if crate::visitfriend::active_friend().is_none() {
+                    return; // Chat refusal already queued /is.
+                }
+                let wid = *last_window_id.read();
+                if wid != 0 {
+                    break wid;
+                }
                 if tokio::time::Instant::now() >= open_deadline {
-                    warn!("[VisitFriend] Visit GUI never opened — falling back to /is this time");
+                    warn!("[VisitFriend] Visit GUI never opened, using /is this session");
+                    crate::visitfriend::disable_for_session();
                     send_chat_command(bot, "/is");
                     return;
                 }
                 tokio::time::sleep(tokio::time::Duration::from_millis(VISIT_GUI_POLL_MS)).await;
-            }
+            };
 
-            let wid = *last_window_id.read();
-            // ContainerSetContent can arrive a tick after OpenScreen. Look for
-            // the visit entry by name, falling back to the historical slot 11
-            // if the window has a layout we do not recognise.
-            let mut slot = VISIT_ISLAND_SLOT;
+            // ContainerSetContent can arrive a tick after OpenScreen.
             let content_deadline = tokio::time::Instant::now()
                 + tokio::time::Duration::from_millis(VISIT_GUI_CONTENT_WAIT_MS);
-            loop {
-                if *last_window_id.read() != wid {
+            let slot = loop {
+                if crate::visitfriend::active_friend().is_none() {
+                    return;
+                }
+                if *last_window_id.read() != wid || open_menu_id(bot) != Some(i32::from(wid)) {
                     warn!("[VisitFriend] Visit GUI closed before click");
                     return;
                 }
-                let found = match bot.menu() {
-                    Ok(menu) => visit_island_slot_from_slots(&menu.slots()),
-                    Err(_) => None,
-                };
-                if let Some(found) = found {
-                    slot = found as i16;
-                    break;
+                if let Ok(menu) = bot.menu() {
+                    let end = *menu.player_slots_range().start();
+                    if let Some(found) = visit_island_slot_from_slots(&menu.slots()[..end]) {
+                        break found as i16;
+                    }
                 }
                 if tokio::time::Instant::now() >= content_deadline {
-                    warn!(
-                        "[VisitFriend] Visit entry not found by name — clicking fallback slot {}",
-                        slot
-                    );
-                    break;
+                    warn!("[VisitFriend] No island entry, using /is this session");
+                    crate::visitfriend::disable_for_session();
+                    send_chat_command(bot, "/is");
+                    return;
                 }
                 tokio::time::sleep(tokio::time::Duration::from_millis(VISIT_GUI_POLL_MS)).await;
-            }
+            };
             info!("[VisitFriend] Clicking visit entry at slot {}", slot);
             click_window_slot(bot, last_window_id, wid, slot).await;
         }
@@ -622,7 +622,7 @@ fn spawn_startup_after_teleport(bot: Client, state: &BotClientState) {
     let last_window_id_startup = state.last_window_id.clone();
     tokio::spawn(async move {
         tokio::time::sleep(tokio::time::Duration::from_secs(ISLAND_TELEPORT_DELAY_SECS)).await;
-        // Go home: friend's island via /visit + slot 11 when
+        // Go home: friend's island via /visit + island entry when
         // visitfriend is active, else /is.
         go_to_island(&bot, &last_window_id_startup).await;
         tokio::time::sleep(tokio::time::Duration::from_secs(
@@ -3858,7 +3858,9 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         });
                     }
                 }
-            } else if is_auction_limit_chat_message(&clean_message) {
+            } else if *state.bot_state.read() == BotState::Selling
+                && is_auction_limit_chat_message(&clean_message)
+            {
                 // Hypixel refused a create because the profile's auction slots
                 // are full (cap includes co-op bonus slots). Latch the flag so
                 // queued listings stop, and close any open create window.
@@ -5384,7 +5386,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             *state.bot_state.write() = BotState::SellingInventoryBz;
         }
         CommandType::GoToIsland => {
-            // Return home — friend's island (/visit + slot 11) when visitfriend
+            // Return home — friend's island (/visit + island entry) when visitfriend
             // is active, else the bot's own island (/is).
             go_to_island(bot, &state.last_window_id).await;
         }
@@ -8948,29 +8950,30 @@ fn auction_lore_at_limit(lore: &[String]) -> bool {
         .to_lowercase();
 
     // "14/17 auctions", "14 / 17 slots", "14 out of 17 auctions".
-    static RATIO_RE: Lazy<regex::Regex> =
-        Lazy::new(|| regex::Regex::new(r"(\d{1,3})\s*(?:/|out\s+of)\s*(\d{1,3})").unwrap());
-    for caps in RATIO_RE.captures_iter(&text) {
-        let used: u32 = match caps[1].parse() {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let cap: u32 = match caps[2].parse() {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if (1..=100).contains(&cap) && used <= cap.saturating_add(5) {
-            return used >= cap;
+    static RATIO_RE: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r"\b([0-9]{1,3})\s*(?:/|out\s+of)\s*([0-9]{1,3})\b").unwrap()
+    });
+    for line in text.lines() {
+        if let Some(caps) = RATIO_RE.captures(line) {
+            let ratio = caps.get(0).unwrap().as_str();
+            if line.trim() != ratio && !line.contains("auction") && !line.contains("slot") {
+                continue;
+            }
+            let used = caps[1].parse::<u32>().unwrap();
+            let cap = caps[2].parse::<u32>().unwrap();
+            if (1..=100).contains(&cap) {
+                return used >= cap;
+            }
         }
     }
 
     // Split labels: "Auctions: 14" and "Limit: 17" / "Maximum: 17".
     static USED_RE: Lazy<regex::Regex> = Lazy::new(|| {
-        regex::Regex::new(r"\bauctions?(?:\s+(?:created|listed|active))?\s*[:=]\s*(\d{1,3})\b")
+        regex::Regex::new(r"(?m)^\s*(?:active\s+)?auctions?(?:\s+(?:created|listed|active))?\s*[:=]\s*(\d{1,3})\b")
             .unwrap()
     });
     static MAX_RE: Lazy<regex::Regex> = Lazy::new(|| {
-        regex::Regex::new(r"\b(?:auction\s+|slot\s+)?(?:limit|max(?:imum)?)\s*[:=]\s*(\d{1,3})\b")
+        regex::Regex::new(r"(?m)^\s*(?:auction\s+)?(?:slot\s+)?(?:limit|max(?:imum)?(?: number of auctions)?)\s*[:=]\s*(\d{1,3})\b")
             .unwrap()
     });
     static MAX_PHRASE_RE: Lazy<regex::Regex> = Lazy::new(|| {
@@ -8997,44 +9000,32 @@ fn auction_lore_at_limit(lore: &[String]) -> bool {
         return used >= cap;
     }
 
-    const AT_LIMIT_PHRASES: &[&str] = &[
-        "maximum number of auctions",
-        "maximum number of active auctions",
-        "maximum auction count",
-        "maximum auctions",
-        "auction limit reached",
-        "auction limit has been reached",
-        "auction slot limit reached",
-        "reached your maximum",
-        "reached the maximum number of auctions",
-        "can't create any more",
-        "cannot create any more",
-        "can't list any more",
-        "cannot list any more",
-        "no more auction slots",
-        "auction slots are full",
-        "auction slots full",
-    ];
-    AT_LIMIT_PHRASES.iter().any(|p| text.contains(p))
+    auction_limit_rejection(&text.replace('\n', " "))
 }
 
-/// Hypixel's chat rejection when the profile is already at its auction cap.
+fn auction_limit_rejection(text: &str) -> bool {
+    static REJECTION: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(concat!(
+            r"\b(?:",
+            r"(?:reached|exceeded) (?:your |the )?(?:maximum(?: number)?(?: of)?(?: \d+)?|limit of \d+) (?:active )?auctions?\b",
+            r"|(?:reached|exceeded) (?:your |the )?(?:maximum )?auction (?:slot )?(?:count|limit)\b",
+            r"|auction (?:slot )?limit (?:has been )?(?:reached|exceeded)\b",
+            r"|(?:can't|cannot) (?:create|list) any more\b",
+            r"|no more auction slots\b|auction slots (?:are )?full\b",
+            r")"
+        )).unwrap()
+    });
+    REJECTION.is_match(text)
+}
+
 fn is_auction_limit_chat_message(clean: &str) -> bool {
-    let m = clean.to_lowercase();
-    if !m.contains("auction") {
-        return false;
-    }
-    m.contains("maximum number of auctions")
-        || m.contains("maximum auction count")
-        || m.contains("maximum number of active auctions")
-        || m.contains("reached your maximum")
-        || m.contains("reached the maximum")
-        || (m.contains("auction limit")
-            && (m.contains("reached") || m.contains("maximum") || m.contains("exceeded")))
-        || m.contains("can't create any more")
-        || m.contains("cannot create any more")
-        || m.contains("auction slots are full")
-        || m.contains("no more auction slots")
+    let m = clean.trim().to_lowercase();
+    (m.starts_with("you ")
+        || m.starts_with("you've ")
+        || m.starts_with("auction ")
+        || m.starts_with("no more "))
+        && m.contains("auction")
+        && auction_limit_rejection(&m)
 }
 
 /// Parse auction slots from the "Manage Auctions" / "My Auctions" GUI window
@@ -12933,9 +12924,10 @@ mod tests {
             ItemStack::Empty,
             ItemStack::Empty,
             ItemStack::Empty,
+            make_named_item("Visit Garden"),
             make_named_item("Visit player's co-op island"),
         ];
-        assert_eq!(visit_island_slot_from_slots(&slots), Some(3));
+        assert_eq!(visit_island_slot_from_slots(&slots), Some(4));
         let slots = vec![ItemStack::Empty, make_named_item("Visit player island")];
         assert_eq!(visit_island_slot_from_slots(&slots), Some(1));
         let slots = vec![make_named_item("Some other button")];
@@ -12950,6 +12942,16 @@ mod tests {
                 .map(|line| line.to_string())
                 .collect::<Vec<_>>()
         };
+        assert!(!auction_lore_at_limit(&lore(&[
+            "Page 1/1",
+            "§e14/17 auctions"
+        ])));
+        assert!(!auction_lore_at_limit(&lore(&[
+            "Active Auctions: 14",
+            "Bid Limit: 10",
+            "Auction Limit: 17"
+        ])));
+        assert!(auction_lore_at_limit(&lore(&["17/17"])));
         // Co-op cap 17, 14 used: extra slots still free -> not at limit.
         assert!(!auction_lore_at_limit(&lore(&[
             "You have 14/17 auctions.",
@@ -12971,6 +12973,14 @@ mod tests {
         assert!(!auction_lore_at_limit(&lore(&[
             "You have 14 out of 17 auctions.",
         ])));
+        assert!(!auction_lore_at_limit(&lore(&[
+            "Maximum number of auctions: 17",
+            "Click to create!"
+        ])));
+        assert!(auction_lore_at_limit(&lore(&[
+            "You have reached the maximum",
+            "number of auctions!"
+        ])));
         // Explicit at-cap phrase without counts.
         assert!(auction_lore_at_limit(&lore(&[
             "You have reached the maximum number of auctions!",
@@ -12984,6 +12994,15 @@ mod tests {
 
     #[test]
     fn auction_limit_chat_detection() {
+        assert!(!is_auction_limit_chat_message(
+            "Bob: You reached your auction limit!"
+        ));
+        assert!(!is_auction_limit_chat_message(
+            "You reached the maximum bid on this auction!"
+        ));
+        assert!(is_auction_limit_chat_message(
+            "You have reached your auction limit!"
+        ));
         assert!(is_auction_limit_chat_message(
             "You have reached the maximum number of auctions!"
         ));
