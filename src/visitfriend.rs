@@ -71,6 +71,56 @@ pub fn disable_for_session() {
     DISABLED_FOR_SESSION.store(true, Ordering::Relaxed);
 }
 
+/// Recognize the chat lines Hypixel sends when a `/visit` cannot land on the
+/// friend's island: guest visits disabled, the island is full, the player is
+/// offline / not on their island, or the warp was refused. Matching is
+/// case-insensitive and runs on the color-stripped chat line.
+///
+/// This replaces the old two-string check, which missed offline / unavailable
+/// island replies. When one was missed the island guard kept treating the bot
+/// as off-home and bounced it through `/lobby` → `/play sb` (the SkyBlock Hub)
+/// in a loop instead of falling back to its own island.
+pub fn is_visit_failure_message(clean: &str) -> bool {
+    let message = clean.to_lowercase();
+    const PHRASES: &[&str] = &[
+        "doesn't allow everyone to guest",
+        "doesn\u{2019}t allow everyone to guest",
+        "does not allow everyone to guest",
+        "couldn't warp you",
+        "could not warp you",
+        "couldn't warp",
+        "failed to warp",
+        "servers_did_not_accept",
+        "servers did not accept",
+        "you can't visit",
+        "you cannot visit",
+        "unable to visit",
+        "failed to visit",
+        "visit failed",
+        "permission to visit",
+        "not on their island",
+        "isn't on their island",
+        "not on their private island",
+        "island is not available",
+        "island isn't available",
+        "island is currently unavailable",
+        "island currently unavailable",
+        "island is full",
+        "island is currently full",
+        "island you're trying to visit is full",
+        "island has reached the maximum",
+        "maximum number of guests",
+        "too many guests",
+        "couldn't find a player",
+        "could not find a player",
+        "couldn't find that player",
+        "player not found",
+        "is not online",
+        "isn't online",
+    ];
+    PHRASES.iter().any(|phrase| message.contains(phrase))
+}
+
 /// Record that a `/visit` was just attempted.
 pub fn note_attempt() {
     if let Ok(mut a) = LAST_ATTEMPT.write() {
@@ -123,5 +173,28 @@ mod tests {
         configure(None);
         assert!(configured_friend().is_none());
         assert!(active_friend().is_none());
+    }
+
+    #[test]
+    fn recognizes_visit_failure_messages() {
+        for line in [
+            "This island doesn't allow everyone to guest!",
+            "Couldn't warp you! Try again later. (SERVERS_DID_NOT_ACCEPT)",
+            "You cannot visit this player's island right now!",
+            "That player is not on their island!",
+            "This island is currently unavailable!",
+            "Couldn't find a player with that name!",
+            "The island you're trying to visit is full.",
+        ] {
+            assert!(is_visit_failure_message(line), "expected failure: {line}");
+        }
+        for line in [
+            "You are playing on profile: Apple",
+            "BIN Auction started for Hyperion!",
+            "Welcome to Hypixel SkyBlock!",
+            "Your island is now open to visitors!",
+        ] {
+            assert!(!is_visit_failure_message(line), "false positive: {line}");
+        }
     }
 }

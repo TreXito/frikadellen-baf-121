@@ -57,39 +57,97 @@ const TELEPORT_COMPLETION_WAIT_SECS: u64 = 3;
 /// Confirmed from a SlotLogger trace: `Slot: 11 | Item: Visit player island`.
 const VISIT_ISLAND_SLOT: i16 = 11;
 
-/// How long to wait for the `/visit` GUI to open before clicking slot 11.
-const VISIT_GUI_OPEN_WAIT_MS: u64 = 1500;
+/// How long to wait for the `/visit` GUI to open before giving up on it.
+const VISIT_GUI_OPEN_WAIT_MS: u64 = 3000;
+/// How long to wait after the visit GUI opens for its slots to populate.
+const VISIT_GUI_CONTENT_WAIT_MS: u64 = 1500;
+/// Poll interval while waiting for the visit GUI / its slots.
+const VISIT_GUI_POLL_MS: u64 = 100;
+
+/// Locate the clickable "Visit player island" entry in the `/visit` GUI by
+/// name/lore instead of trusting a fixed slot. The ender-eye used to sit at
+/// slot 11, but a friend with a co-op profile or multiple islands can shift
+/// the entries; clicking a stale slot left the bot in the Hub and the island
+/// guard bounced it through `/lobby` → `/play sb` forever.
+fn visit_island_slot_from_slots(slots: &[azalea_inventory::ItemStack]) -> Option<usize> {
+    if let Some(i) = find_slot_by_name(slots, "Visit player island") {
+        return Some(i);
+    }
+    for (i, item) in slots.iter().enumerate() {
+        if let Some(display) = get_item_display_name_from_slot(item) {
+            let lower = remove_mc_colors(&display).to_lowercase();
+            if lower.contains("visit") && (lower.contains("island") || lower.contains("garden")) {
+                return Some(i);
+            }
+        }
+    }
+    find_slot_by_lore_contains(slots, "visit player island")
+        .or_else(|| find_slot_by_lore_contains(slots, "visit this island"))
+        .or_else(|| find_slot_by_lore_contains(slots, "visit their island"))
+}
 
 /// Send the bot to its "home" island. When `visitfriend` is active this is the
 /// configured friend's island — `/visit <friend>` then a click on the
-/// "Visit player island" ender-eye (slot 11). Otherwise it is the bot's own
-/// island via `/is`. Returns once the navigation input has been sent; the caller
-/// waits for the teleport to complete. A friend that has guest visits disabled
-/// answers the slot-11 click with a chat line that `main.rs` turns into a
-/// session fallback to `/is` (see `crate::visitfriend`).
+/// "Visit player island" ender-eye (located by name, falling back to slot 11).
+/// Otherwise it is the bot's own island via `/is`. Returns once the navigation
+/// input has been sent; the caller waits for the teleport to complete. A friend
+/// that refuses the visit answers the click with a chat line that `main.rs`
+/// turns into a session fallback to `/is` (see `crate::visitfriend`).
 async fn go_to_island(bot: &Client, last_window_id: &Arc<RwLock<u8>>) {
     match crate::visitfriend::active_friend() {
         Some(friend) => {
-            info!(
-                "[VisitFriend] Heading to {}'s island via /visit + slot {}",
-                friend, VISIT_ISLAND_SLOT
-            );
+            info!("[VisitFriend] Heading to {}'s island via /visit", friend);
             crate::visitfriend::note_attempt();
             // Clear the window id first so a slow/failed `/visit` (no GUI) is
             // detected reliably below instead of clicking into a stale window.
             *last_window_id.write() = 0;
             send_chat_command(bot, &format!("/visit {}", friend));
-            // Wait for the visit GUI to open, then click the ender-eye. The GUI
-            // is a normal container, so `last_window_id` is updated to its id by
-            // the OpenScreen handler by the time this fires.
-            tokio::time::sleep(tokio::time::Duration::from_millis(VISIT_GUI_OPEN_WAIT_MS)).await;
-            let wid = *last_window_id.read();
-            if wid > 0 {
-                click_window_slot(bot, last_window_id, wid, VISIT_ISLAND_SLOT).await;
-            } else {
-                warn!("[VisitFriend] Visit GUI never opened — falling back to /is this time");
-                send_chat_command(bot, "/is");
+
+            // Wait for the visit GUI to open. A fixed 1.5 s sleep was too short
+            // on laggy / proxied links: it saw no window, sent /is, and the
+            // friend visit never happened.
+            let open_deadline = tokio::time::Instant::now()
+                + tokio::time::Duration::from_millis(VISIT_GUI_OPEN_WAIT_MS);
+            while *last_window_id.read() == 0 {
+                if tokio::time::Instant::now() >= open_deadline {
+                    warn!("[VisitFriend] Visit GUI never opened — falling back to /is this time");
+                    send_chat_command(bot, "/is");
+                    return;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(VISIT_GUI_POLL_MS)).await;
             }
+
+            let wid = *last_window_id.read();
+            // ContainerSetContent can arrive a tick after OpenScreen. Look for
+            // the visit entry by name, falling back to the historical slot 11
+            // if the window has a layout we do not recognise.
+            let mut slot = VISIT_ISLAND_SLOT;
+            let content_deadline = tokio::time::Instant::now()
+                + tokio::time::Duration::from_millis(VISIT_GUI_CONTENT_WAIT_MS);
+            loop {
+                if *last_window_id.read() != wid {
+                    warn!("[VisitFriend] Visit GUI closed before click");
+                    return;
+                }
+                let found = match bot.menu() {
+                    Ok(menu) => visit_island_slot_from_slots(&menu.slots()),
+                    Err(_) => None,
+                };
+                if let Some(found) = found {
+                    slot = found as i16;
+                    break;
+                }
+                if tokio::time::Instant::now() >= content_deadline {
+                    warn!(
+                        "[VisitFriend] Visit entry not found by name — clicking fallback slot {}",
+                        slot
+                    );
+                    break;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(VISIT_GUI_POLL_MS)).await;
+            }
+            info!("[VisitFriend] Clicking visit entry at slot {}", slot);
+            click_window_slot(bot, last_window_id, wid, slot).await;
         }
         None => {
             send_chat_command(bot, "/is");
@@ -3800,6 +3858,22 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         });
                     }
                 }
+            } else if is_auction_limit_chat_message(&clean_message) {
+                // Hypixel refused a create because the profile's auction slots
+                // are full (cap includes co-op bonus slots). Latch the flag so
+                // queued listings stop, and close any open create window.
+                warn!(
+                    "[Auction] Auction limit reached (chat): \"{}\" — going idle",
+                    clean_message
+                );
+                state.auction_at_limit.store(true, Ordering::Relaxed);
+                if *state.bot_state.read() == BotState::Selling {
+                    let window_id = *state.last_window_id.read();
+                    if window_id > 0 {
+                        send_raw_close(&bot, window_id, &state.handlers);
+                    }
+                    *state.bot_state.write() = BotState::Idle;
+                }
             } else if clean_message.contains("BIN Auction started for") {
                 // "BIN Auction started for <item>!" — Hypixel's confirmation that our listing
                 // was accepted.  Emit AuctionListed using the context stored in state.
@@ -6846,10 +6920,12 @@ async fn handle_window_interaction(
                     // "Manage Auctions" opened — find "Create Auction" button by name
                     if window_title.contains("Manage Auctions") {
                         if let Some(i) = find_slot_by_name(&slots, "Create Auction") {
-                            // Check if auction limit reached (TypeScript: check lore for "maximum number")
+                            // Check if the profile is really at its auction slot cap.
+                            // Hypixel shows the real cap (including co-op bonus slots)
+                            // in this button's lore; parse counts instead of matching
+                            // the bare word "limit".
                             let lore = get_item_lore_from_slot(&slots[i]);
-                            let lore_text = lore.join(" ").to_lowercase();
-                            if lore_text.contains("maximum") || lore_text.contains("limit") {
+                            if auction_lore_at_limit(&lore) {
                                 warn!("[Auction] Maximum auction count reached, going idle");
                                 state.auction_at_limit.store(true, Ordering::Relaxed);
                                 send_raw_close(bot, window_id, &state.handlers);
@@ -8853,6 +8929,112 @@ fn rebuild_cached_window_json(bot: &Client, state: &BotClientState) {
     if let Ok(s) = serde_json::to_string(&json) {
         *state.cached_window_json.write() = Some(s);
     }
+}
+
+/// Does the "Create Auction" button lore say the profile is at its auction
+/// slot cap? Hypixel shows the profile's real cap here, including the +3
+/// slots per extra co-op member (14 solo, 17+ for a co-op).
+///
+/// The old check flagged any lore containing "maximum" or "limit", which
+/// false-positived on co-op profiles whose lore mentions the (higher) limit
+/// without being at it. Prefer an explicit used/cap count when present, and
+/// only fall back to an unambiguous at-cap phrase otherwise.
+fn auction_lore_at_limit(lore: &[String]) -> bool {
+    let text = lore
+        .iter()
+        .map(|line| remove_mc_colors(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase();
+
+    // "14/17 auctions", "14 / 17 slots", "14 out of 17 auctions".
+    static RATIO_RE: Lazy<regex::Regex> =
+        Lazy::new(|| regex::Regex::new(r"(\d{1,3})\s*(?:/|out\s+of)\s*(\d{1,3})").unwrap());
+    for caps in RATIO_RE.captures_iter(&text) {
+        let used: u32 = match caps[1].parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let cap: u32 = match caps[2].parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if (1..=100).contains(&cap) && used <= cap.saturating_add(5) {
+            return used >= cap;
+        }
+    }
+
+    // Split labels: "Auctions: 14" and "Limit: 17" / "Maximum: 17".
+    static USED_RE: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r"\bauctions?(?:\s+(?:created|listed|active))?\s*[:=]\s*(\d{1,3})\b")
+            .unwrap()
+    });
+    static MAX_RE: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r"\b(?:auction\s+|slot\s+)?(?:limit|max(?:imum)?)\s*[:=]\s*(\d{1,3})\b")
+            .unwrap()
+    });
+    static MAX_PHRASE_RE: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(
+            r"\b(?:up\s+to|maximum(?:\s+number)?\s+of)\s+(\d{1,3})\s+(?:active\s+)?auctions?\b",
+        )
+        .unwrap()
+    });
+
+    let used = USED_RE
+        .captures(&text)
+        .and_then(|c| c[1].parse::<u32>().ok())
+        .filter(|v| *v <= 100);
+    let cap = MAX_RE
+        .captures(&text)
+        .and_then(|c| c[1].parse::<u32>().ok())
+        .or_else(|| {
+            MAX_PHRASE_RE
+                .captures(&text)
+                .and_then(|c| c[1].parse::<u32>().ok())
+        })
+        .filter(|v| (1..=100).contains(v));
+    if let (Some(used), Some(cap)) = (used, cap) {
+        return used >= cap;
+    }
+
+    const AT_LIMIT_PHRASES: &[&str] = &[
+        "maximum number of auctions",
+        "maximum number of active auctions",
+        "maximum auction count",
+        "maximum auctions",
+        "auction limit reached",
+        "auction limit has been reached",
+        "auction slot limit reached",
+        "reached your maximum",
+        "reached the maximum number of auctions",
+        "can't create any more",
+        "cannot create any more",
+        "can't list any more",
+        "cannot list any more",
+        "no more auction slots",
+        "auction slots are full",
+        "auction slots full",
+    ];
+    AT_LIMIT_PHRASES.iter().any(|p| text.contains(p))
+}
+
+/// Hypixel's chat rejection when the profile is already at its auction cap.
+fn is_auction_limit_chat_message(clean: &str) -> bool {
+    let m = clean.to_lowercase();
+    if !m.contains("auction") {
+        return false;
+    }
+    m.contains("maximum number of auctions")
+        || m.contains("maximum auction count")
+        || m.contains("maximum number of active auctions")
+        || m.contains("reached your maximum")
+        || m.contains("reached the maximum")
+        || (m.contains("auction limit")
+            && (m.contains("reached") || m.contains("maximum") || m.contains("exceeded")))
+        || m.contains("can't create any more")
+        || m.contains("cannot create any more")
+        || m.contains("auction slots are full")
+        || m.contains("no more auction slots")
 }
 
 /// Parse auction slots from the "Manage Auctions" / "My Auctions" GUI window
@@ -12742,6 +12924,75 @@ mod tests {
     fn test_find_slot_no_match() {
         let slots = vec![make_named_item("Enchanted Bread"), make_named_item("Wheat")];
         assert_eq!(find_slot_by_name(&slots, "turbo wheat v"), None);
+    }
+
+    #[test]
+    fn visit_entry_is_found_by_name_not_fixed_slot() {
+        // Co-op / multi-island visit windows can put the entry elsewhere.
+        let slots = vec![
+            ItemStack::Empty,
+            ItemStack::Empty,
+            ItemStack::Empty,
+            make_named_item("Visit player's co-op island"),
+        ];
+        assert_eq!(visit_island_slot_from_slots(&slots), Some(3));
+        let slots = vec![ItemStack::Empty, make_named_item("Visit player island")];
+        assert_eq!(visit_island_slot_from_slots(&slots), Some(1));
+        let slots = vec![make_named_item("Some other button")];
+        assert_eq!(visit_island_slot_from_slots(&slots), None);
+    }
+
+    #[test]
+    fn auction_lore_respects_coop_extra_slots() {
+        let lore = |lines: &[&str]| {
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+        };
+        // Co-op cap 17, 14 used: extra slots still free -> not at limit.
+        assert!(!auction_lore_at_limit(&lore(&[
+            "You have 14/17 auctions.",
+            "Click to create a new auction!",
+        ])));
+        // Same 17-slot profile once full -> at limit.
+        assert!(auction_lore_at_limit(&lore(&["You have 17/17 auctions."])));
+        // Separate count / cap lines (with the word limit, which used to false-positive).
+        assert!(!auction_lore_at_limit(&lore(&[
+            "Auctions: 14",
+            "Auction Limit: 17",
+            "Click to create!",
+        ])));
+        assert!(auction_lore_at_limit(&lore(&[
+            "Auctions: 17",
+            "Auction Limit: 17",
+        ])));
+        // Prose form with co-op cap.
+        assert!(!auction_lore_at_limit(&lore(&[
+            "You have 14 out of 17 auctions.",
+        ])));
+        // Explicit at-cap phrase without counts.
+        assert!(auction_lore_at_limit(&lore(&[
+            "You have reached the maximum number of auctions!",
+        ])));
+        // Unrelated "limit" text must not latch the at-limit flag.
+        assert!(!auction_lore_at_limit(&lore(&[
+            "Per-Item Bid Limit: 50B coins",
+            "You can create up to 17 auctions.",
+        ])));
+    }
+
+    #[test]
+    fn auction_limit_chat_detection() {
+        assert!(is_auction_limit_chat_message(
+            "You have reached the maximum number of auctions!"
+        ));
+        assert!(is_auction_limit_chat_message(
+            "You reached your maximum of 14 auctions!"
+        ));
+        assert!(!is_auction_limit_chat_message(
+            "You purchased a Hyperion for 600,000,000 coins!"
+        ));
     }
 
     #[test]

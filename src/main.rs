@@ -170,13 +170,22 @@ fn current_skyblock_area(lines: &[String]) -> Option<String> {
     })
 }
 
-/// The sidebar says the bot is home: its own island, or any island while
-/// visitfriend is active (a friend's island shows "⏣ <name>'s Island").
+/// Private-island area names Hypixel shows on the sidebar: own island, a
+/// friend's island ("⏣ <name>'s Island"), a co-op island, or a garden.
+fn is_private_island_area(area: &str) -> bool {
+    area.contains("Island")
+        || area.contains("Garden")
+        || area.contains("Co-op")
+        || area.contains("Coop")
+}
+
+/// The sidebar says the bot is home: its own island, or any private island
+/// while visitfriend is active.
 fn sidebar_shows_home(lines: &[String]) -> bool {
     lines.iter().any(|l| l.contains("Your Island"))
         || (frikadellen_baf::visitfriend::active_friend().is_some()
             && current_skyblock_area(lines)
-                .map(|a| a.contains("Island"))
+                .map(|a| is_private_island_area(&a))
                 .unwrap_or(false))
 }
 
@@ -3105,20 +3114,20 @@ async fn main() -> Result<()> {
                     }
 
                     // Friend-island visit refused. After we click the "Visit
-                    // player island" ender-eye, a friend who has guest visits
-                    // disabled answers with "Couldn't warp you!" /
-                    // "This island doesn't allow everyone to guest!". Only react
-                    // when we actually attempted a visit recently (so an
-                    // unrelated warp failure can't disable the feature), and only
-                    // while it's still active. Fall back to our own island for the
-                    // rest of the session and notify.
+                    // player island" ender-eye, Hypixel answers a refused visit
+                    // with a chat line ("Couldn't warp you!", "This island
+                    // doesn't allow everyone to guest!", player offline / not on
+                    // their island / island full). Only react when we actually
+                    // attempted a visit recently (so an unrelated warp failure
+                    // can't disable the feature), and only while it's still
+                    // active. Fall back to our own island for the rest of the
+                    // session and notify.
                     if let Some(friend) = frikadellen_baf::visitfriend::active_friend() {
                         // Only react to a warp failure that follows a visit WE
-                        // initiated in the last 20s, so an unrelated
+                        // initiated in the last 30s, so an unrelated
                         // "Couldn't warp you!" can't disable the feature.
-                        let is_visit_refusal = frikadellen_baf::visitfriend::recently_attempted(20)
-                            && (clean.contains("doesn't allow everyone to guest")
-                                || clean.contains("Couldn't warp you"));
+                        let is_visit_refusal = frikadellen_baf::visitfriend::recently_attempted(30)
+                            && frikadellen_baf::visitfriend::is_visit_failure_message(&clean);
                         if is_visit_refusal {
                             warn!(
                                 "[VisitFriend] {}'s island refused the bot — falling back to our own island for this session",
@@ -7070,6 +7079,27 @@ async fn main() -> Result<()> {
                     }
                 }
 
+                // If the last attempt to reach the friend's island missed, do
+                // NOT bounce through /lobby → /play sb (the SkyBlock Hub): that
+                // lands in the Hub again and repeats forever. Fall back to our
+                // own island for this session instead; /is works from the Hub.
+                if island_miss && frikadellen_baf::visitfriend::active_friend().is_some() {
+                    if let Some(friend) = frikadellen_baf::visitfriend::active_friend() {
+                        warn!(
+                            "[AFKHandler] Could not reach {}'s island — falling back to our own island for this session",
+                            friend
+                        );
+                        frikadellen_baf::visitfriend::disable_for_session();
+                        let baf_msg = format!(
+                            "§f[§4BAF§f]: §eCould not reach {}'s island — flipping on our own island this session",
+                            friend
+                        );
+                        print_mc_chat(&baf_msg);
+                        let _ = chat_tx_island.send(baf_msg);
+                    }
+                    island_miss = false;
+                }
+
                 let lines = bot_client_island.get_scoreboard_lines();
                 match island_guard_route(current_skyblock_area(&lines).as_deref(), island_miss) {
                     IslandRoute::IslandCommand(area) => {
@@ -8031,13 +8061,13 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        current_skyblock_area, is_ban_disconnect, is_direct_address, island_guard_route,
-        mark_activity, note_maintenance, parse_bz_list_flip_detail, parse_cofl_bz_h_total_profit,
-        parse_cofl_profit_response, parse_island_visitor, parse_name_mention, parse_short_number,
-        restore_flip_tracker, save_flip_tracker, secs_since_activity,
-        should_drop_bazaar_command_during_ah_pause, should_enqueue_periodic_auction_claim,
-        sidebar_shows_home, skyblock_in_maintenance, FlipTrackerMap, IslandRoute,
-        MAX_TRACKED_FLIP_AGE_SECS,
+        current_skyblock_area, is_ban_disconnect, is_direct_address, is_private_island_area,
+        island_guard_route, mark_activity, note_maintenance, parse_bz_list_flip_detail,
+        parse_cofl_bz_h_total_profit, parse_cofl_profit_response, parse_island_visitor,
+        parse_name_mention, parse_short_number, restore_flip_tracker, save_flip_tracker,
+        secs_since_activity, should_drop_bazaar_command_during_ah_pause,
+        should_enqueue_periodic_auction_claim, sidebar_shows_home, skyblock_in_maintenance,
+        FlipTrackerMap, IslandRoute, MAX_TRACKED_FLIP_AGE_SECS,
     };
     use frikadellen_baf::types::{BotState, CommandType};
 
@@ -8111,6 +8141,11 @@ mod tests {
     fn home_is_the_own_island_sidebar() {
         let island = vec!["SKYBLOCK".to_string(), " ⏣ Your Island".to_string()];
         assert!(sidebar_shows_home(&island));
+        assert!(is_private_island_area("Bob's Island"));
+        assert!(is_private_island_area("Bob's Co-op"));
+        assert!(is_private_island_area("Garden"));
+        assert!(!is_private_island_area("Hub"));
+        assert!(!is_private_island_area("Village"));
         let hub = vec!["SKYBLOCK".to_string(), " ⏣ Hub".to_string()];
         assert!(!sidebar_shows_home(&hub));
         let lobby = vec!["Rank: Default".to_string(), "Achievements: 0".to_string()];
