@@ -291,7 +291,12 @@ To rotate between multiple accounts:
    ```
 3. Each account will be authenticated via Microsoft login on first use. The bot stores session tokens so you only need to authenticate once per account.
 
-Set `multi_switch_time = 0` or leave it unset to disable rotation.
+Set `multi_switch_time = 0` or leave it unset to disable the timer.
+
+Switching happens between sessions: the incoming account runs the startup
+collection pass (claims sold and expired auctions) and then uploads its inventory
+to COFL and requests `sellinventory`, so items carried over from its last session
+are relisted and stay buyable instead of sitting unlisted until they expire.
 
 ---
 
@@ -365,7 +370,7 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `ingame_name` | string | — | Minecraft username(s), comma-separated for multi-account |
-| `multi_switch_time` | float | `0` | Hours between account switches (0 = disabled) |
+| `multi_switch_time` | float | `0` | Hours between account switches (0 = disabled timer). Each switch claims sold/expired auctions and relists inventory on the incoming account |
 | `web_gui_port` | integer | `8080` | Port for the web control panel |
 | `web_gui_password` | string | random | Password for the web panel. Generated on first run; cannot be empty |
 | `enable_console_input` | boolean | `true` | Allow typing commands in the terminal |

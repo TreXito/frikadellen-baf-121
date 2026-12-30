@@ -1677,6 +1677,86 @@ fn clear_session_time(path: &std::path::Path, ign: &str) {
     }
 }
 
+/// Rotate to `next_name`, transferring a COFL license only when the target
+/// account has no active license of its own, then re-exec the bot process.
+#[allow(clippy::too_many_arguments)]
+async fn perform_account_switch(
+    reason: &str,
+    next_index: usize,
+    next_name: String,
+    index_path: std::path::PathBuf,
+    session_times_path: std::path::PathBuf,
+    current_name: String,
+    chat_tx: broadcast::Sender<String>,
+    license_map: Arc<Mutex<frikadellen_baf::session::LicenseMap>>,
+    detected_license: Arc<std::sync::atomic::AtomicU32>,
+    ws_client: CoflWebSocket,
+) -> ! {
+    info!(
+        "[AccountSwitch] {} — switching from {} to account {} ({})",
+        reason,
+        current_name,
+        next_index + 1,
+        next_name
+    );
+
+    // Decide license transfer under the lock, then drop it before awaiting.
+    let license_index = {
+        let map = license_map.lock().ok();
+        match map.as_ref() {
+            Some(m) => {
+                if frikadellen_baf::session::active_license_for(m, &next_name).is_some() {
+                    info!(
+                        "[AccountSwitch] Target {} already has an active license — not transferring",
+                        next_name
+                    );
+                    None
+                } else {
+                    frikadellen_baf::session::license_transfer_index(m, &current_name, &next_name)
+                        .or_else(|| {
+                            let d = detected_license.load(Ordering::Relaxed);
+                            (d > 0).then_some(d)
+                        })
+                }
+            }
+            None => {
+                let d = detected_license.load(Ordering::Relaxed);
+                (d > 0).then_some(d)
+            }
+        }
+    };
+
+    // Clear session time for the outgoing account so it starts fresh the next
+    // time it is rotated in.
+    clear_session_time(&session_times_path, &current_name);
+    info!("[AccountSwitch] Cleared session time for {}", current_name);
+
+    // Mark the incoming account so the next process starts a fresh session
+    // (profit + uptime reset to 0).
+    frikadellen_baf::session::write_account_switch_marker(&next_name);
+
+    if let Some(license_index) = license_index {
+        info!(
+            "[AccountSwitch] Transferring COFL license {} to {}",
+            license_index, next_name
+        );
+        if let Err(e) = ws_client.transfer_license(license_index, &next_name).await {
+            warn!("[AccountSwitch] Failed to transfer license: {}", e);
+        }
+        // Give COFL time to process the license transfer before restarting.
+        sleep(Duration::from_secs(3)).await;
+    }
+
+    if let Err(e) = std::fs::write(&index_path, next_index.to_string()) {
+        warn!("[AccountSwitch] Failed to write account index: {}", e);
+    }
+    let baf_msg = format!("§f[§4BAF§f]: §eSwitching to account §b{}§e...", next_name);
+    print_mc_chat(&baf_msg);
+    let _ = chat_tx.send(baf_msg);
+    info!("[AccountSwitch] Restarting process with next account...");
+    restart_process();
+}
+
 /// Print a colorful ANSI startup banner to the terminal.
 fn print_startup_banner() {
     const C: &str = "\x1b[96m"; // aqua
@@ -2042,11 +2122,16 @@ async fn main() -> Result<()> {
     // Tuple: (tier, expires_str) e.g. ("Premium Plus", "2026-Feb-10 08:55 UTC").
     let cofl_premium: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
 
-    // Auto-detected COFL license index for the first account's IGN.
-    // Populated at startup by requesting `/cofl licenses list <first_ign>` and
+    // Auto-detected COFL license index for the current account's IGN.
+    // Populated at startup by requesting `/cofl licenses list <ign>` and
     // parsing the `N>` numbered index from the response.
     // 0 means no license detected.
     let detected_cofl_license = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    // Known license entries for every configured account (lowercase IGN →
+    // (global index, tier)). Populated by startup license searches and used to
+    // decide whether a switch actually needs to transfer a license.
+    let cofl_licenses: Arc<Mutex<frikadellen_baf::session::LicenseMap>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     // Coflnet authentication flag — set to true when the COFL "Hello <IGN>"
     // message is received. Flip processing is blocked until this is true so the
@@ -2381,27 +2466,31 @@ async fn main() -> Result<()> {
     };
 
     // When multi-account is enabled, request the COFL licenses list at startup
-    // searching by the current account's IGN so we get its global license index.
-    // Delay slightly to let the WS authenticate first.
+    // for every configured account so we know which accounts already own an
+    // active license before any switch. Delay slightly to let the WS
+    // authenticate first; space requests so COFL can answer each search.
     if ingame_names.len() > 1 {
         let ws_license = ws_client.clone();
-        let current_ign = ingame_name.clone();
+        let names_for_license = ingame_names.clone();
         tokio::spawn(async move {
             tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-            let args = format!("list {}", current_ign);
-            let data_json = serde_json::json!(args).to_string();
-            let message = serde_json::json!({
-                "type": "licenses",
-                "data": data_json
-            })
-            .to_string();
-            if let Err(e) = ws_license.send_message(&message).await {
-                warn!("[LicenseDetect] Failed to request licenses list: {}", e);
-            } else {
-                info!(
-                    "[LicenseDetect] Requested COFL licenses list for '{}'",
-                    current_ign
-                );
+            for ign in names_for_license {
+                let args = format!("list {}", ign);
+                let data_json = serde_json::json!(args).to_string();
+                let message = serde_json::json!({
+                    "type": "licenses",
+                    "data": data_json
+                })
+                .to_string();
+                if let Err(e) = ws_license.send_message(&message).await {
+                    warn!(
+                        "[LicenseDetect] Failed to request licenses list for '{}': {}",
+                        ign, e
+                    );
+                } else {
+                    info!("[LicenseDetect] Requested COFL licenses list for '{}'", ign);
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(1200)).await;
             }
         });
     }
@@ -2762,6 +2851,7 @@ async fn main() -> Result<()> {
             previous_session_secs,
             hypixel_api_key: config.hypixel_api_key.clone(),
             detected_cofl_license: detected_cofl_license.clone(),
+            cofl_licenses: cofl_licenses.clone(),
             profit_tracker: profit_tracker.clone(),
             anonymize_webhook_name: anonymize_webhook_name.clone(),
             bazaar_tracker: bazaar_tracker.clone(),
@@ -3490,6 +3580,39 @@ async fn main() -> Result<()> {
                                     "[Startup] Failed to send /cofl set listhours {}: {}",
                                     list_hours, e
                                 );
+                            }
+                        });
+                    }
+                    // After login/account switch, the startup workflow has just
+                    // claimed sold and expired auctions back into inventory. Upload
+                    // that inventory and ask COFL to list it again so the incoming
+                    // account's items stay buyable between sessions instead of
+                    // sitting unlisted until the next timer rotation or idle sweep.
+                    if enable_ah_flips_events.load(Ordering::Relaxed)
+                        && !ws_client_for_events.is_finder()
+                    {
+                        let ws = ws_client_for_events.clone();
+                        let bot = bot_client_clone.clone();
+                        tokio::spawn(async move {
+                            sleep(Duration::from_secs(3)).await;
+                            if let Some(inv_json) = bot.get_cached_inventory_json() {
+                                let upload_msg = serde_json::json!({
+                                    "type": "uploadInventory",
+                                    "data": inv_json
+                                })
+                                .to_string();
+                                let _ = ws.send_message(&upload_msg).await;
+                                sleep(Duration::from_millis(600)).await;
+                            }
+                            let msg = serde_json::json!({
+                                "type": "sellinventory",
+                                "data": serde_json::to_string("").unwrap_or_default()
+                            })
+                            .to_string();
+                            if let Err(e) = ws.send_message(&msg).await {
+                                warn!("[Startup] Failed to request COFL sellinventory: {}", e);
+                            } else {
+                                info!("[Startup] Requested COFL sellinventory to relist carried inventory");
                             }
                         });
                     }
@@ -4569,6 +4692,7 @@ async fn main() -> Result<()> {
     let flip_diag_ws = flip_diag.clone();
     let chat_tx_ws = chat_tx.clone();
     let detected_cofl_license_ws = detected_cofl_license.clone();
+    let cofl_licenses_ws = cofl_licenses.clone();
     let cofl_authenticated_ws = cofl_authenticated.clone();
     let ingame_names_ws = ingame_names.clone();
     let license_default_sent_ws = license_default_sent.clone();
@@ -4730,11 +4854,11 @@ async fn main() -> Result<()> {
                     // Store flip in tracker keyed by its auction id so ItemPurchased /
                     // ItemSold webhooks can include profit without two same-name flips
                     // colliding.
+                    let received_at = Instant::now();
                     match flip_tracker_key(&flip) {
                         Some(key) => {
                             if let Ok(mut tracker) = flip_tracker_ws.lock() {
-                                let now = Instant::now();
-                                tracker.insert(key, (flip.clone(), 0, now, now));
+                                tracker.insert(key, (flip.clone(), 0, received_at, received_at));
                             }
                         }
                         None => {
@@ -4745,13 +4869,11 @@ async fn main() -> Result<()> {
                         }
                     }
 
-                    // Queue the flip command
-                    // Buy-speed start time is now set in execute_command when
-                    // /viewauction is sent, so the measurement covers the
-                    // relevant path: command-send → coins-in-escrow.
+                    // Queue the flip command. Buy speed is the FULL receive →
+                    // escrow time, so carry the flip's receipt instant with it.
                     flip_diag_ws.record_accepted();
                     command_queue_clone.enqueue(
-                        CommandType::PurchaseAuction { flip },
+                        CommandType::PurchaseAuction { flip, received_at },
                         CommandPriority::Critical,
                         false, // Not interruptible
                     );
@@ -5795,11 +5917,16 @@ async fn main() -> Result<()> {
                     }
                 }
                 CoflEvent::LicenseList { entries, page: _ } => {
-                    // Auto-detect the license index for the current account's IGN.
-                    // We searched by `/cofl licenses list <current_ign>`, so the
-                    // response contains entries with global license indices.
-                    // Look for any non-NONE license matching the current IGN first,
-                    // then fall back to any known IGN.
+                    // Record every entry we see so a later account switch knows
+                    // whether the target already owns an active license.
+                    if let Ok(mut map) = cofl_licenses_ws.lock() {
+                        for (name, idx, tier) in &entries {
+                            map.insert(name.trim().to_lowercase(), (*idx, tier.clone()));
+                        }
+                    }
+                    // Auto-detect the license index for the CURRENT account's IGN.
+                    // We must not borrow another account's license here: that
+                    // would later transfer it away from an account that needs it.
                     let current_ign = &ingame_name_ws;
                     if let Some((found_ign, global_idx, tier)) =
                         entries.iter().find(|(name, _, tier)| {
@@ -5812,9 +5939,13 @@ async fn main() -> Result<()> {
                             tier, global_idx, found_ign
                         );
                         detected_cofl_license_ws.store(*global_idx, Ordering::Relaxed);
+                    } else if let Some((found_ign, _, _)) = entries
+                        .iter()
+                        .find(|(name, _, _)| name.eq_ignore_ascii_case(current_ign))
+                    {
+                        info!("[LicenseDetect] Found '{}' but only has NONE licenses — no transfer needed", found_ign);
                     } else if let Some((found_ign, global_idx, tier)) =
                         entries.iter().find(|(name, _, tier)| {
-                            // Check all configured IGNs as a fallback
                             ingame_names_ws
                                 .iter()
                                 .any(|ign| name.eq_ignore_ascii_case(ign))
@@ -5822,18 +5953,12 @@ async fn main() -> Result<()> {
                         })
                     {
                         info!(
-                            "[LicenseDetect] Found {} license index {} for '{}' (other account)",
+                            "[LicenseDetect] Active {} license index {} belongs to '{}' (not current account)",
                             tier, global_idx, found_ign
                         );
-                        detected_cofl_license_ws.store(*global_idx, Ordering::Relaxed);
-                    } else if let Some((found_ign, _, _)) = entries
-                        .iter()
-                        .find(|(name, _, _)| name.eq_ignore_ascii_case(current_ign))
-                    {
-                        info!("[LicenseDetect] Found '{}' but only has NONE licenses — no transfer needed", found_ign);
                     } else {
-                        // No active license found for any configured IGN — set the
-                        // default account so the user's subscription tier is applied.
+                        // No active license found — set the default account so the
+                        // user's subscription tier is applied.
                         if !license_default_sent_ws.load(Ordering::Relaxed) {
                             license_default_sent_ws.store(true, Ordering::Relaxed);
                             let ws = ws_client_clone.clone();
@@ -7308,13 +7433,14 @@ async fn main() -> Result<()> {
         });
     }
 
-    // Automatic account switching timer.
-    // When multiple accounts are configured and `multi_switch_time` is set, switch to the
-    // next account after the specified number of hours by persisting the next account index
-    // and restarting the process.
-    // Subtract previously accumulated session time so the timer continues from where
-    // it left off after a restart (e.g. humanization break, manual restart, crash).
+    // Automatic account switching between sessions. Each incoming account runs
+    // startup claim/relist work before settling into its flipping session.
+    let switch_in_progress = Arc::new(AtomicBool::new(false));
     if ingame_names.len() > 1 {
+        // Automatic account switching timer.
+        // When `multi_switch_time` is set, switch to the next account after the
+        // specified number of hours. Subtract previously accumulated session time
+        // so the timer continues where it left off after a restart.
         if let Some(switch_hours) = config.multi_switch_time {
             let switch_secs = (switch_hours * 3600.0) as u64;
             let remaining_secs = switch_secs.saturating_sub(previous_session_secs);
@@ -7323,9 +7449,11 @@ async fn main() -> Result<()> {
             let index_path = account_index_path.clone();
             let chat_tx_switch = chat_tx.clone();
             let detected_license_switch = detected_cofl_license.clone();
+            let licenses_switch = cofl_licenses.clone();
             let ws_switch = ws_client.clone();
             let session_times_path_switch = session_times_path.clone();
             let ign_switch = ingame_name.clone();
+            let switch_guard = switch_in_progress.clone();
             if remaining_secs == 0 {
                 info!(
                     "[AccountSwitch] Session time ({:.1}h) already exceeds switch threshold ({:.1}h) — will switch after 30s startup grace",
@@ -7347,38 +7475,22 @@ async fn main() -> Result<()> {
                     remaining_secs
                 };
                 sleep(Duration::from_secs(delay)).await;
-                info!(
-                    "[AccountSwitch] Switch time reached — switching to account {} ({})",
-                    next_index + 1,
-                    next_name
-                );
-                // Clear session time for the outgoing account so it starts
-                // fresh when this account is used again.
-                clear_session_time(&session_times_path_switch, &ign_switch);
-                info!("[AccountSwitch] Cleared session time for {}", ign_switch);
-                // Mark the incoming account so the next process start begins a
-                // fresh session (profit + uptime reset to 0) instead of resuming
-                // stale totals when the restart lands inside the quick-restart
-                // window.
-                frikadellen_baf::session::write_account_switch_marker(&next_name);
-                // Transfer the COFL license to the next account before restarting.
-                let license_index = detected_license_switch.load(Ordering::Relaxed);
-                if license_index > 0 {
-                    if let Err(e) = ws_switch.transfer_license(license_index, &next_name).await {
-                        warn!("[AccountSwitch] Failed to transfer license: {}", e);
-                    }
-                    // Give COFL time to process the license transfer before restarting.
-                    sleep(Duration::from_secs(3)).await;
+                if switch_guard.swap(true, Ordering::SeqCst) {
+                    return;
                 }
-                // Persist the next account index so the next process invocation picks it up.
-                if let Err(e) = std::fs::write(&index_path, next_index.to_string()) {
-                    warn!("[AccountSwitch] Failed to write account index: {}", e);
-                }
-                let baf_msg = format!("§f[§4BAF§f]: §eSwitching to account §b{}§e...", next_name);
-                print_mc_chat(&baf_msg);
-                let _ = chat_tx_switch.send(baf_msg);
-                info!("[AccountSwitch] Restarting process with next account...");
-                restart_process();
+                perform_account_switch(
+                    "Switch time reached",
+                    next_index,
+                    next_name,
+                    index_path,
+                    session_times_path_switch,
+                    ign_switch,
+                    chat_tx_switch,
+                    licenses_switch,
+                    detected_license_switch,
+                    ws_switch,
+                )
+                .await;
             });
         }
     }

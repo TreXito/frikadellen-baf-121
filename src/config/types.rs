@@ -86,7 +86,7 @@ pub struct Config {
 
     /// Time in hours after which the bot switches to the next account in `ingame_name`.
     /// Only used when multiple accounts are specified. E.g. `multi_switch_time = 12.0`
-    /// means switch accounts every 12 hours. Set to `0` to disable automatic switching.
+    /// means switch accounts every 12 hours. Set to `0` to disable the timer.
     #[serde(default, with = "opt_f64_as_zero")]
     pub multi_switch_time: Option<f64>,
 

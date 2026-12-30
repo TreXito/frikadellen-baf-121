@@ -366,6 +366,7 @@ mod tests {
     fn dummy_purchase_auction() -> CommandType {
         use crate::types::Flip;
         CommandType::PurchaseAuction {
+            received_at: Instant::now(),
             flip: Flip {
                 item_name: "Diamond".into(),
                 starting_bid: 800,

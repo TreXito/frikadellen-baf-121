@@ -1049,9 +1049,11 @@ pub struct BotClient {
     /// when "Putting coins in escrow" arrives.
     purchase_start_time: Arc<RwLock<Option<std::time::Instant>>>,
     /// Time when the BIN Auction View window opened for the current purchase.
-    /// Buy speed is measured from here (view-open → coins-in-escrow) so it
-    /// reflects the bot's act-on-open speed rather than the /viewauction RTT.
+    /// Internal timing diagnostics only; displayed buy speed starts at receipt.
     bin_view_open_time: Arc<RwLock<Option<std::time::Instant>>>,
+    /// Monotonic instant when the flip arrived from COFL/the finder.
+    /// Displayed buy speed is the full receive → "Putting coins in escrow" time.
+    purchase_received_time: Arc<RwLock<Option<std::time::Instant>>>,
     /// Shared AH-pause flag so ManageOrders can self-abort when AH flips are incoming.
     pub bazaar_flips_paused: Arc<AtomicBool>,
     /// Buffer of Hypixel chat messages to send as a chatBatch to Coflnet WebSocket.
@@ -1253,6 +1255,7 @@ impl BotClient {
             cached_my_auctions_json: Arc::new(RwLock::new(None)),
             purchase_start_time: Arc::new(RwLock::new(None)),
             bin_view_open_time: Arc::new(RwLock::new(None)),
+            purchase_received_time: Arc::new(RwLock::new(None)),
             bazaar_flips_paused: Arc::new(AtomicBool::new(false)),
             chat_batch_buffer: Arc::new(RwLock::new(Vec::new())),
             cached_window_json,
@@ -1352,6 +1355,7 @@ impl BotClient {
             bazaar_order_rejected: self.bazaar_order_rejected.clone(),
             purchase_start_time: self.purchase_start_time.clone(),
             bin_view_open_time: self.bin_view_open_time.clone(),
+            purchase_received_time: self.purchase_received_time.clone(),
             last_buy_speed_ms: Arc::new(RwLock::new(None)),
             last_buy_via_bed: Arc::new(RwLock::new(None)),
             last_buy_escrow_at_ms: Arc::new(RwLock::new(None)),
@@ -1876,9 +1880,8 @@ impl BotClient {
         std::mem::take(&mut *buf)
     }
 
-    /// Record the current instant as the buy-speed start time.
-    /// Called from execute_command right before /viewauction is sent,
-    /// so buy speed measures **command-send → coins-in-escrow**.
+    /// Record the current instant as the /viewauction send time for diagnostics.
+    /// Displayed buy speed starts from the flip receipt, not from this marker.
     pub fn mark_purchase_start(&self) {
         *self.purchase_start_time.write() = Some(std::time::Instant::now());
     }
@@ -2125,9 +2128,12 @@ pub struct BotClientState {
     /// Shared with `BotClient` so main.rs can set it when the flip arrives.
     pub purchase_start_time: Arc<RwLock<Option<std::time::Instant>>>,
     /// Time when the BIN Auction View window opened for the current purchase —
-    /// the start of the (new) buy-speed measurement.
+    /// kept for timing diagnostics only (no longer the displayed buy speed).
     pub bin_view_open_time: Arc<RwLock<Option<std::time::Instant>>>,
-    /// Buy speed in ms: from /viewauction sent to "Putting coins in escrow..."
+    /// Monotonic instant when the flip arrived from COFL/the finder. The
+    /// displayed buy speed is the full receive → "Putting coins in escrow" time.
+    pub purchase_received_time: Arc<RwLock<Option<std::time::Instant>>>,
+    /// Buy speed in ms: full flip receive → "Putting coins in escrow..."
     pub last_buy_speed_ms: Arc<RwLock<Option<u64>>>,
     /// How the last buy resolved: `Some(true)` if it went through a bed
     /// (grace-period) timing loop, `Some(false)` if it was an instant gold_nugget
@@ -2352,6 +2358,7 @@ impl Default for BotClientState {
             bazaar_order_rejected: Arc::new(AtomicBool::new(false)),
             purchase_start_time: Arc::new(RwLock::new(None)),
             bin_view_open_time: Arc::new(RwLock::new(None)),
+            purchase_received_time: Arc::new(RwLock::new(None)),
             last_buy_speed_ms: Arc::new(RwLock::new(None)),
             last_buy_via_bed: Arc::new(RwLock::new(None)),
             last_buy_escrow_at_ms: Arc::new(RwLock::new(None)),
@@ -3602,14 +3609,10 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 // "Putting coins in escrow..." — purchase accepted by server.
                 state.escrow_seen.store(true, Ordering::Relaxed);
                 *state.last_buy_escrow_at_ms.write() = Some(chrono::Utc::now().timestamp_millis());
-                // Buy speed is measured from when the BIN Auction View opened
-                // (act-on-open speed), falling back to the /viewauction send time
-                // if the view-open marker is somehow missing.
-                let start = state
-                    .bin_view_open_time
-                    .write()
-                    .take()
-                    .or_else(|| *state.purchase_start_time.read());
+                // Buy speed is the FULL flip receive → escrow time (TPM-style),
+                // not the old view-open → escrow segment.
+                let _ = state.bin_view_open_time.write().take();
+                let start = state.purchase_received_time.write().take();
                 // Always clear the /viewauction marker too so it doesn't leak.
                 *state.purchase_start_time.write() = None;
                 // If the bed branch never fired for this purchase, it was an
@@ -3627,7 +3630,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         "§f[§4BAF§f]: §aAuction bought in {}ms",
                         speed_ms
                     )));
-                    info!("[AH] Buy speed (view-open → escrow): {}ms", speed_ms);
+                    info!("[AH] Buy speed (receive → escrow): {}ms", speed_ms);
                 }
             } else if *state.bot_state.read() == BotState::Purchasing
                 && is_terminal_purchase_failure_message(&clean_message)
@@ -3661,6 +3664,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     state.skip_click_sent.store(false, Ordering::Relaxed);
                     reset_bed_skip_before_purchase();
                     *state.purchase_start_time.write() = None;
+                    *state.purchase_received_time.write() = None;
                     *state.pending_purchase_at_ms.write() = None;
                     clear_pending_purchases(&state);
                     state.bed_timing_active.store(false, Ordering::Relaxed);
@@ -4873,7 +4877,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                 bot.write_chat_packet(message);
             }
         }
-        CommandType::PurchaseAuction { flip } => {
+        CommandType::PurchaseAuction { flip, received_at } => {
             // Send /viewauction command
             let uuid = match flip.uuid.as_deref().filter(|s| !s.is_empty()) {
                 Some(u) => u,
@@ -4896,6 +4900,8 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // Reset the bed/nugget classifier for THIS purchase.
             *state.last_buy_via_bed.write() = None;
             *state.last_buy_escrow_at_ms.write() = None;
+            // Buy speed starts when the flip was received, not when the window opened.
+            *state.purchase_received_time.write() = Some(*received_at);
 
             // Send /viewauction immediately — do NOT wait for tick alignment.
             // The server processes incoming packets at the end of each 50ms
@@ -4903,14 +4909,11 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // very next tick window.  Waiting for a tick boundary only added
             // up to 50ms of unnecessary latency.
 
-            // Record buy-speed start time right before sending /viewauction
-            // so the measurement covers command-send → coins-in-escrow (the
-            // relevant metric), NOT flip-receive → escrow which includes
-            // unrelated queue wait time.
-            // Safe: commands execute sequentially from the queue processor.
+            // Internal timing diagnostic only: when /viewauction went out.
+            // The displayed buy speed is the full flip-receive → escrow time,
+            // set from `received_at` above.
             *state.purchase_start_time.write() = Some(std::time::Instant::now());
-            // Clear the BIN-view-open marker; it's set when the auction view
-            // actually opens, and buy speed is measured from there.
+            // Clear the BIN-view-open diagnostic marker.
             *state.bin_view_open_time.write() = None;
 
             send_raw_chat_command(bot, &chat_command);
@@ -5466,6 +5469,7 @@ async fn handle_window_interaction(
         // buy flow treats it as a fresh, untimed purchase (bed timing falls back to
         // the bed's own displayed grace time).
         *state.purchase_start_time.write() = None;
+        *state.purchase_received_time.write() = None;
         *state.pending_purchase_at_ms.write() = None;
         *state.last_buy_via_bed.write() = None;
         *state.last_buy_escrow_at_ms.write() = None;
@@ -5996,6 +6000,7 @@ async fn handle_window_interaction(
                         );
                         let _ = state.event_tx.send(BotEvent::ChatMessage(msg.to_string()));
                         *state.purchase_start_time.write() = None;
+                        *state.purchase_received_time.write() = None;
                         *state.pending_purchase_at_ms.write() = None;
                         clear_pending_purchases(state);
                         send_raw_close(bot, window_id, &state.handlers);

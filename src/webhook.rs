@@ -247,7 +247,7 @@ fn format_purse(n: u64) -> String {
 }
 
 pub async fn send_webhook_auth_failed(
-    _ingame_name: &str,
+    ingame_name: &str,
     attempt: u32,
     max_retries: u32,
     error: &str,
@@ -256,15 +256,16 @@ pub async fn send_webhook_auth_failed(
 ) {
     let description = if attempt >= max_retries {
         format!(
-            "All {} authentication attempts failed.\nThe process will restart automatically.",
-            max_retries
+            "**{}** — all {} authentication attempts failed.\nThe process will restart automatically.",
+            ingame_name, max_retries
         )
     } else {
         format!(
-            "Authentication failed (attempt {}/{}).\n```\n{}\n```",
+            "**{}** — authentication failed (attempt {}/{}).\n```\n{}\n```",
+            ingame_name,
             attempt,
             max_retries,
-            redact_account(error, _ingame_name)
+            redact_account(error, ingame_name)
         )
     };
 
@@ -273,9 +274,7 @@ pub async fn send_webhook_auth_failed(
             "title": "🔒 Authentication Failed",
             "description": description,
             "color": 0xe74c3cu32,
-            "footer": {
-                "text": "BAF"
-            },
+            "footer": account_footer(ingame_name, ""),
             "timestamp": chrono::Utc::now().to_rfc3339()
         }]
     });
@@ -286,7 +285,7 @@ pub async fn send_webhook_auth_failed(
 /// Notify (and optionally ping) the owner that a player is visiting the bot's
 /// island. `visitor` is the bare Minecraft name (rank/color stripped).
 pub async fn send_webhook_island_visitor(
-    _ingame_name: &str,
+    ingame_name: &str,
     visitor: &str,
     discord_id: Option<&str>,
     webhook_url: &str,
@@ -299,9 +298,7 @@ pub async fn send_webhook_island_visitor(
             "thumbnail": {
                 "url": format!("https://mc-heads.net/avatar/{}/64.png", visitor)
             },
-            "footer": {
-                "text": "BAF"
-            },
+            "footer": account_footer(ingame_name, ""),
             "timestamp": chrono::Utc::now().to_rfc3339()
         }]
     });
@@ -326,9 +323,7 @@ pub async fn send_webhook_name_mention(
             "title": "💬 You were mentioned",
             "description": format!("```\n{}\n```", safe_line),
             "color": 0xf1c40fu32,
-            "footer": {
-                "text": "BAF"
-            },
+            "footer": account_footer(ingame_name, ""),
             "timestamp": chrono::Utc::now().to_rfc3339()
         }]
     });
@@ -337,7 +332,7 @@ pub async fn send_webhook_name_mention(
 }
 
 pub async fn send_webhook_initialized(
-    _ingame_name: &str,
+    ingame_name: &str,
     ah_enabled: bool,
     bazaar_enabled: bool,
     connection_id: Option<&str>,
@@ -368,9 +363,7 @@ pub async fn send_webhook_initialized(
             "title": "✓ Started BAF",
             "description": description,
             "color": 0x00ff88u32,
-            "footer": {
-                "text": "BAF"
-            }
+            "footer": account_footer(ingame_name, "")
         })
     } else {
         serde_json::json!({
@@ -378,9 +371,7 @@ pub async fn send_webhook_initialized(
             "description": description,
             "color": 0x00ff88u32,
             "fields": fields,
-            "footer": {
-                "text": "BAF"
-            }
+            "footer": account_footer(ingame_name, "")
         })
     };
     let payload = serde_json::json!({ "embeds": [embed] });
@@ -388,7 +379,7 @@ pub async fn send_webhook_initialized(
 }
 
 pub async fn send_webhook_startup_complete(
-    _ingame_name: &str,
+    ingame_name: &str,
     orders_found: u64,
     ah_enabled: bool,
     bazaar_enabled: bool,
@@ -429,9 +420,7 @@ pub async fn send_webhook_startup_complete(
             "title": "🚀 Startup Workflow Complete",
             "description": description,
             "color": 0x2ecc71u32,
-            "footer": {
-                "text": "BAF"
-            },
+            "footer": account_footer(ingame_name, ""),
             "timestamp": chrono::Utc::now().to_rfc3339()
         }]
     });
@@ -442,7 +431,7 @@ pub async fn send_webhook_startup_complete(
 // struct would obscure the mapping to webhook JSON.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_item_purchased(
-    _ingame_name: &str,
+    ingame_name: &str,
     item_name: &str,
     price: u64,
     target: Option<u64>,
@@ -473,9 +462,7 @@ pub async fn send_webhook_item_purchased(
             "description": description,
             "color": 0x00ff00,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
-            "footer": {
-                "text": trade_footer(purse, finder, via_bed)
-            }
+            "footer": trade_footer(ingame_name, purse, finder, via_bed)
         }]
     });
     post_embed(webhook_url, payload).await;
@@ -488,7 +475,7 @@ pub async fn send_webhook_item_purchased(
 /// Sent instead of the ordinary purchase embed so a hand-bought item is obvious
 /// in the feed rather than showing up as a flip with every field blank.
 pub async fn send_webhook_manual_purchase(
-    _ingame_name: &str,
+    ingame_name: &str,
     item_name: &str,
     price: u64,
     purse: Option<u64>,
@@ -509,9 +496,7 @@ pub async fn send_webhook_manual_purchase(
             "description": description,
             "color": 0xe67e22u32,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
-            "footer": {
-                "text": trade_footer(purse, None, None)
-            }
+            "footer": trade_footer(ingame_name, purse, None, None)
         }]
     });
     post_embed(webhook_url, payload).await;
@@ -519,7 +504,7 @@ pub async fn send_webhook_manual_purchase(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_item_sold(
-    _ingame_name: &str,
+    ingame_name: &str,
     item_name: &str,
     price: u64,
     buyer: &str,
@@ -561,9 +546,7 @@ pub async fn send_webhook_item_sold(
             "description": description,
             "color": 0x0099ff,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
-            "footer": {
-                "text": trade_footer(purse, None, None)
-            }
+            "footer": trade_footer(ingame_name, purse, None, None)
         }]
     });
     post_embed(webhook_url, payload).await;
@@ -638,7 +621,7 @@ pub fn digest_order_cancelled(purse: Option<u64>) {
 
 /// Spawn the bazaar digest flusher: every `interval_secs`, if any bazaar order
 /// activity accumulated, post ONE consolidated embed and reset the accumulator.
-pub fn spawn_bazaar_digest_flusher(webhook_url: String, _ingame_name: String, interval_secs: u64) {
+pub fn spawn_bazaar_digest_flusher(webhook_url: String, ingame_name: String, interval_secs: u64) {
     let interval = interval_secs.max(10);
     tokio::spawn(async move {
         loop {
@@ -650,12 +633,17 @@ pub fn spawn_bazaar_digest_flusher(webhook_url: String, _ingame_name: String, in
                     _ => continue,
                 }
             };
-            post_bazaar_digest(&webhook_url, &snapshot, interval).await;
+            post_bazaar_digest(&webhook_url, &ingame_name, &snapshot, interval).await;
         }
     });
 }
 
-async fn post_bazaar_digest(webhook_url: &str, d: &BazaarDigest, window_secs: u64) {
+async fn post_bazaar_digest(
+    webhook_url: &str,
+    ingame_name: &str,
+    d: &BazaarDigest,
+    window_secs: u64,
+) {
     let net = d.net_profit;
     let color: u32 = if !d.has_profit {
         0x3498db // neutral blue when nothing collected with a profit figure
@@ -681,9 +669,7 @@ async fn post_bazaar_digest(webhook_url: &str, d: &BazaarDigest, window_secs: u6
             "title": "📦 Bazaar Activity",
             "description": description,
             "color": color,
-            "footer": {
-                "text": trade_footer(d.latest_purse, None, None)
-            }
+            "footer": trade_footer(ingame_name, d.latest_purse, None, None)
         }]
     });
     post_embed(webhook_url, payload).await;
@@ -793,7 +779,7 @@ pub fn spawn_found_flip_flusher(webhook_url: String) {
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub async fn send_webhook_bazaar_order_placed(
-    _ingame_name: &str,
+    ingame_name: &str,
     item_name: &str,
     amount: u64,
     price_per_unit: f64,
@@ -825,9 +811,7 @@ pub async fn send_webhook_bazaar_order_placed(
             "description": description,
             "color": color,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
-            "footer": {
-                "text": trade_footer(purse, None, None)
-            }
+            "footer": trade_footer(ingame_name, purse, None, None)
         }]
     });
     post_embed(webhook_url, payload).await;
@@ -838,7 +822,7 @@ pub async fn send_webhook_bazaar_order_placed(
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub async fn send_webhook_bazaar_order_collected(
-    _ingame_name: &str,
+    ingame_name: &str,
     item_name: &str,
     is_buy_order: bool,
     amount: Option<u64>,
@@ -890,9 +874,7 @@ pub async fn send_webhook_bazaar_order_collected(
             "description": description,
             "color": color,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
-            "footer": {
-                "text": trade_footer(purse, None, None)
-            }
+            "footer": trade_footer(ingame_name, purse, None, None)
         }]
     });
     post_embed(webhook_url, payload).await;
@@ -903,7 +885,7 @@ pub async fn send_webhook_bazaar_order_collected(
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub async fn send_webhook_bazaar_order_cancelled(
-    _ingame_name: &str,
+    ingame_name: &str,
     item_name: &str,
     is_buy_order: bool,
     amount: Option<u64>,
@@ -932,27 +914,23 @@ pub async fn send_webhook_bazaar_order_cancelled(
             "description": description,
             "color": color,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
-            "footer": {
-                "text": trade_footer(purse, None, None)
-            }
+            "footer": trade_footer(ingame_name, purse, None, None)
         }]
     });
     post_embed(webhook_url, payload).await;
 }
 
 /// Webhook sent when the bazaar daily sell value limit is reached.
-pub async fn send_webhook_bazaar_daily_limit(_ingame_name: &str, webhook_url: &str) {
+pub async fn send_webhook_bazaar_daily_limit(ingame_name: &str, webhook_url: &str) {
     let payload = serde_json::json!({
         "embeds": [{
             "title": "⚠️ Bazaar Daily Limit Reached",
-            "description": "Bazaar flips disabled until the 0:00 UTC daily reset.",
+            "description": format!("**{}** hit the bazaar daily sell value limit. Bazaar flips disabled until the 0:00 UTC daily reset.", ingame_name),
             "color": 0xFF0000u32,
             "fields": [
                 {"name": "⏰ Resets At", "value": format!("<t:{}:R>", next_utc_midnight_unix()), "inline": true},
             ],
-            "footer": {
-                "text": "BAF"
-            }
+            "footer": account_footer(ingame_name, "")
         }]
     });
     post_embed(webhook_url, payload).await;
@@ -967,7 +945,7 @@ pub fn next_utc_midnight_unix() -> u64 {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_auction_listed(
-    _ingame_name: &str,
+    ingame_name: &str,
     item_name: &str,
     starting_bid: u64,
     duration_hours: u64,
@@ -990,9 +968,7 @@ pub async fn send_webhook_auction_listed(
             "description": description,
             "color": 0xe67e22u32,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
-            "footer": {
-                "text": trade_footer(purse, None, None)
-            }
+            "footer": trade_footer(ingame_name, purse, None, None)
         }]
     });
     post_embed(webhook_url, payload).await;
@@ -1066,9 +1042,7 @@ pub async fn send_webhook_banned(
         "title": title,
         "description": description,
         "color": 0xe74c3cu32,
-        "footer": {
-            "text": "BAF"
-        },
+        "footer": account_footer(ingame_name, ""),
         "timestamp": chrono::Utc::now().to_rfc3339()
     });
     if !fields.is_empty() {
@@ -1120,7 +1094,7 @@ pub async fn send_webhook_banned_public(reason: &str) {
 /// Send a webhook when "You cannot view this auction!" is detected (no booster cookie).
 /// Pings the user so they can manually log in and buy a booster cookie.
 pub async fn send_webhook_no_cookie(
-    _ingame_name: &str,
+    ingame_name: &str,
     discord_id: Option<&str>,
     webhook_url: &str,
 ) {
@@ -1129,9 +1103,7 @@ pub async fn send_webhook_no_cookie(
             "title": "🍪 No Booster Cookie",
             "description": "Received \"You cannot view this auction!\" This usually means the account has no active booster cookie.\n\nLog in manually and buy a booster cookie, then start the bot again.",
             "color": 0xe67e22u32,
-            "footer": {
-                "text": "BAF"
-            },
+            "footer": account_footer(ingame_name, ""),
             "timestamp": chrono::Utc::now().to_rfc3339()
         }]
     });
@@ -1142,7 +1114,7 @@ pub async fn send_webhook_no_cookie(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_auction_cancelled(
-    _ingame_name: &str,
+    ingame_name: &str,
     item_name: &str,
     starting_bid: u64,
     auction_uuid: Option<&str>,
@@ -1163,9 +1135,7 @@ pub async fn send_webhook_auction_cancelled(
             "description": description,
             "color": 0xe74c3cu32,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
-            "footer": {
-                "text": trade_footer(purse, None, None)
-            }
+            "footer": trade_footer(ingame_name, purse, None, None)
         }]
     });
     post_embed(webhook_url, payload).await;
@@ -1177,7 +1147,7 @@ pub async fn send_webhook_auction_cancelled(
 /// spawned "goodbye" notification races `process::exit` and normally loses, so
 /// this is the one webhook that must not be fire-and-forget.
 pub async fn send_webhook_session_killed(
-    _ingame_name: &str,
+    ingame_name: &str,
     purse: Option<u64>,
     uptime_secs: u64,
     webhook_url: &str,
@@ -1204,9 +1174,7 @@ pub async fn send_webhook_session_killed(
             "title": "🛑 Session Killed",
             "description": description,
             "color": 0xe74c3cu32,
-            "footer": {
-                "text": "BAF"
-            }
+            "footer": account_footer(ingame_name, "")
         }]
     });
     post_embed(webhook_url, payload).await;
@@ -1223,7 +1191,7 @@ pub const DIVINE_PROFIT_THRESHOLD: u64 = 1_000_000_000;
 /// Also always sends an anonymized notification to the shared public channel.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_legendary_flip(
-    _ingame_name: &str,
+    ingame_name: &str,
     item_name: &str,
     price: u64,
     target: Option<u64>,
@@ -1255,9 +1223,7 @@ pub async fn send_webhook_legendary_flip(
             "description": description,
             "color": 0xFFD700u32,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
-            "footer": {
-                "text": trade_footer(purse, finder, via_bed)
-            }
+            "footer": trade_footer(ingame_name, purse, finder, via_bed)
         }]
     });
     let ping = discord_id.map(|id| format!("<@{}>", id));
@@ -1271,7 +1237,7 @@ pub async fn send_webhook_legendary_flip(
 /// Also always sends an anonymized notification to the shared public channel.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_divine_flip(
-    _ingame_name: &str,
+    ingame_name: &str,
     item_name: &str,
     price: u64,
     target: Option<u64>,
@@ -1303,9 +1269,7 @@ pub async fn send_webhook_divine_flip(
             "description": description,
             "color": 0x00FFFFu32,
             "thumbnail": {"url": format!("https://sky.coflnet.com/static/icon/{}?size=64", safe_item)},
-            "footer": {
-                "text": trade_footer(purse, finder, via_bed)
-            }
+            "footer": trade_footer(ingame_name, purse, finder, via_bed)
         }]
     });
     let ping = discord_id.map(|id| format!("<@{}>", id));
@@ -1400,8 +1364,36 @@ fn redact_account(text: &str, name: &str) -> String {
         .into_owned()
 }
 
-fn trade_footer(purse: Option<u64>, finder: Option<&str>, via_bed: Option<bool>) -> String {
-    let mut footer = String::from("BAF");
+/// Build an embed footer with the account IGN and avatar, plus optional details.
+/// The account identity is present on every personal webhook so multi-account
+/// logs are distinguishable at a glance.
+fn account_footer(ingame_name: &str, details: &str) -> serde_json::Value {
+    let name = ingame_name.trim();
+    let mut text = String::from("BAF");
+    if !name.is_empty() {
+        text.push_str(&format!(" • {name}"));
+    }
+    if !details.is_empty() {
+        text.push_str(&format!(" • {details}"));
+    }
+    let mut footer = serde_json::json!({ "text": text });
+    if !name.is_empty() {
+        footer.as_object_mut().expect("footer is an object").insert(
+            "icon_url".to_string(),
+            serde_json::json!(format!("https://mc-heads.net/avatar/{}/32.png", name)),
+        );
+    }
+    footer
+}
+
+/// Trade footer details (finder, bed/nugget, purse) with IGN + avatar.
+fn trade_footer(
+    ingame_name: &str,
+    purse: Option<u64>,
+    finder: Option<&str>,
+    via_bed: Option<bool>,
+) -> serde_json::Value {
+    let mut details = String::new();
     if let Some(f) = finder.filter(|f| !f.is_empty()) {
         // Convert COFL snake_case finder names to readable form
         // e.g. "SNIPER_MEDIAN" → "Sniper Median"
@@ -1418,15 +1410,21 @@ fn trade_footer(purse: Option<u64>, finder: Option<&str>, via_bed: Option<bool>)
             })
             .collect::<Vec<_>>()
             .join(" ");
-        footer.push_str(&format!(" • {readable}"));
+        details.push_str(&readable);
     }
     if let Some(bed) = via_bed {
-        footer.push_str(if bed { " • Bed" } else { " • Nugget" });
+        if !details.is_empty() {
+            details.push_str(" • ");
+        }
+        details.push_str(if bed { "Bed" } else { "Nugget" });
     }
     if let Some(balance) = purse {
-        footer.push_str(&format!(" • Purse: {} coins", format_purse(balance)));
+        if !details.is_empty() {
+            details.push_str(" • ");
+        }
+        details.push_str(&format!("Purse: {} coins", format_purse(balance)));
     }
-    footer
+    account_footer(ingame_name, &details)
 }
 
 /// Format an epoch-ms timestamp as `HH:MM:SS.mmm` (UTC).
@@ -1480,9 +1478,6 @@ fn purchase_description(
                 format_ts_ms(r),
                 format_ts_ms(p)
             ));
-            if p >= r {
-                text.push_str(&format!(" (+{}ms)", p - r));
-            }
         }
         (Some(r), None) => text.push_str(&format!("\nReceived `{} UTC`", format_ts_ms(r))),
         (None, Some(p)) => text.push_str(&format!("\nPurchased `{} UTC`", format_ts_ms(p))),
@@ -1840,7 +1835,7 @@ pub fn should_notify_ban(ingame_name: &str, reason: &str) -> bool {
 /// unsold. `None` means Coflnet has not answered yet this session (or the bot is
 /// finder-primary and there is no Coflnet to ask), and the field is omitted.
 pub async fn send_webhook_profit_summary(
-    _ingame_name: &str,
+    ingame_name: &str,
     ah_profit: i64,
     bz_profit: i64,
     realized_ah: Option<(i64, u64)>,
@@ -1875,9 +1870,10 @@ pub async fn send_webhook_profit_summary(
             "title": "📊 Profit Summary",
             "description": description,
             "color": 0x2ecc71u32,
-            "footer": {
-                "text": format!("BAF • Uptime: {}", format_duration(uptime_secs))
-            }
+            "footer": account_footer(
+                ingame_name,
+                &format!("Uptime: {}", format_duration(uptime_secs))
+            )
         }]
     });
     post_embed(webhook_url, payload).await;
@@ -1885,7 +1881,7 @@ pub async fn send_webhook_profit_summary(
 
 /// Send a webhook when the bot takes a human-like rest break.
 pub async fn send_webhook_rest_break_start(
-    _ingame_name: &str,
+    ingame_name: &str,
     break_duration_secs: u64,
     webhook_url: &str,
 ) {
@@ -1898,55 +1894,47 @@ pub async fn send_webhook_rest_break_start(
                 now_unix() + break_duration_secs,
             ),
             "color": 0xf39c12u32,
-            "footer": {
-                "text": "BAF"
-            }
+            "footer": account_footer(ingame_name, "")
         }]
     });
     post_embed(webhook_url, payload).await;
 }
 
 /// Send a webhook when the bot reconnects after a rest break.
-pub async fn send_webhook_rest_break_end(_ingame_name: &str, webhook_url: &str) {
+pub async fn send_webhook_rest_break_end(ingame_name: &str, webhook_url: &str) {
     let payload = serde_json::json!({
         "embeds": [{
             "title": "☀️ Break Over",
             "description": "Reconnecting and resuming operations.",
             "color": 0x2ecc71u32,
-            "footer": {
-                "text": "BAF"
-            }
+            "footer": account_footer(ingame_name, "")
         }]
     });
     post_embed(webhook_url, payload).await;
 }
 
 /// Send a webhook when the bot goes offline because SkyBlock is in maintenance.
-pub async fn send_webhook_maintenance_offline(_ingame_name: &str, webhook_url: &str) {
+pub async fn send_webhook_maintenance_offline(ingame_name: &str, webhook_url: &str) {
     let payload = serde_json::json!({
         "embeds": [{
             "title": "🛠️ SkyBlock Maintenance",
             "description": "Hypixel says SkyBlock is under maintenance. Going offline and \
                             watching status.hypixel.net, will reconnect when it is back.",
             "color": 0xf39c12u32,
-            "footer": {
-                "text": "BAF"
-            }
+            "footer": account_footer(ingame_name, "")
         }]
     });
     post_embed(webhook_url, payload).await;
 }
 
 /// Send a webhook when a maintenance wait ends and the bot reconnects.
-pub async fn send_webhook_maintenance_over(_ingame_name: &str, reason: &str, webhook_url: &str) {
+pub async fn send_webhook_maintenance_over(ingame_name: &str, reason: &str, webhook_url: &str) {
     let payload = serde_json::json!({
         "embeds": [{
             "title": "✅ Maintenance Over",
             "description": format!("Reconnecting: {}.", reason),
             "color": 0x2ecc71u32,
-            "footer": {
-                "text": "BAF"
-            }
+            "footer": account_footer(ingame_name, "")
         }]
     });
     post_embed(webhook_url, payload).await;
@@ -1955,7 +1943,7 @@ pub async fn send_webhook_maintenance_over(_ingame_name: &str, reason: &str, web
 /// Send a webhook when a friend's island refuses the bot's visit (guest visits
 /// disabled). The `visitfriend` option is ignored for the rest of the session
 /// and the bot flips on its own island instead.
-pub async fn send_webhook_visit_refused(_ingame_name: &str, friend: &str, webhook_url: &str) {
+pub async fn send_webhook_visit_refused(ingame_name: &str, friend: &str, webhook_url: &str) {
     let payload = serde_json::json!({
         "embeds": [{
             "title": "🚪 Friend Island Unavailable",
@@ -1965,9 +1953,7 @@ pub async fn send_webhook_visit_refused(_ingame_name: &str, friend: &str, webhoo
                 friend,
             ),
             "color": 0xf39c12u32,
-            "footer": {
-                "text": "BAF"
-            }
+            "footer": account_footer(ingame_name, "")
         }]
     });
     post_embed(webhook_url, payload).await;
@@ -1976,8 +1962,9 @@ pub async fn send_webhook_visit_refused(_ingame_name: &str, friend: &str, webhoo
 #[cfg(test)]
 mod tests {
     use super::{
-        ban_age_secs, ban_identity, ban_is_recent, order_description, parse_ban_duration_secs,
-        parse_ban_reason, purchase_description, redact_account, trade_footer,
+        account_footer, ban_age_secs, ban_identity, ban_is_recent, order_description,
+        parse_ban_duration_secs, parse_ban_reason, purchase_description, redact_account,
+        trade_footer,
     };
 
     #[test]
@@ -1995,15 +1982,26 @@ mod tests {
         assert!(text.contains("[Coflnet](https://sky.coflnet.com/auction/abc?refId=9KKPN9)"));
         assert!(text.contains("**Sword** for `1.00K` coins in `123ms`"));
         assert!(text.contains("Est. **+400** (40.0%) • Target `1.50K`"));
-        assert!(text.contains("`00:00:00.000 → 00:00:00.123 UTC` (+123ms)"));
+        assert!(text.contains("`00:00:00.000 → 00:00:00.123 UTC`"));
+        assert!(!text.contains("(+123ms)"));
     }
 
     #[test]
-    fn account_free_footer_and_mentions() {
-        assert_eq!(trade_footer(None, None, None), "BAF");
+    fn footer_carries_account_name_and_avatar() {
+        assert_eq!(account_footer("", "")["text"].as_str(), Some("BAF"));
+        assert!(account_footer("", "").get("icon_url").is_none());
         assert_eq!(
-            trade_footer(Some(1000), Some("BAF_FINDER"), Some(false)),
-            "BAF • Baf Finder • Nugget • Purse: 1.0k coins"
+            account_footer("Player_1", "Uptime: 2h 5m")["text"].as_str(),
+            Some("BAF • Player_1 • Uptime: 2h 5m")
+        );
+        assert_eq!(
+            account_footer("Player_1", "")["icon_url"].as_str(),
+            Some("https://mc-heads.net/avatar/Player_1/32.png")
+        );
+        let footer = trade_footer("Player_1", Some(1000), Some("BAF_FINDER"), Some(false));
+        assert_eq!(
+            footer["text"].as_str(),
+            Some("BAF • Player_1 • Baf Finder • Nugget • Purse: 1.0k coins")
         );
         assert_eq!(
             redact_account("Hello, Player_1!", "player_1"),
