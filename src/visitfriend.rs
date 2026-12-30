@@ -3,12 +3,12 @@
 //!
 //! When `visitfriend` names a friend's IGN, every place that would send the bot
 //! to its OWN island (`/is`) instead sends it to that friend's island via
-//! `/visit <friend>` followed by a click on slot 11 (the "Visit player island"
-//! ender-eye in the visit GUI). The friend's island becomes the bot's default
+//! `/visit <friend>` followed by a click on the "Visit player island"
+//! ender-eye in the visit GUI. The friend's island becomes the bot's default
 //! "home" so the AFK / stall guards return it there rather than teleporting it
 //! back to its own island.
 //!
-//! If the friend has guest visits disabled, Hypixel answers the slot-11 click
+//! If the friend has guest visits disabled, Hypixel answers the visit click
 //! with "Couldn't warp you!" / "This island doesn't allow everyone to guest!".
 //! In that case the feature is disabled for the rest of the session (the bot
 //! flips on its own island instead) and a webhook is sent.
@@ -71,6 +71,62 @@ pub fn disable_for_session() {
     DISABLED_FOR_SESSION.store(true, Ordering::Relaxed);
 }
 
+/// Recognize the chat lines Hypixel sends when a `/visit` cannot land on the
+/// friend's island: guest visits disabled, the island is full, the player is
+/// offline / not on their island, or the warp was refused. Matching is
+/// case-insensitive and runs on the color-stripped chat line.
+///
+/// This replaces the old two-string check, which missed offline / unavailable
+/// island replies. When one was missed the island guard kept treating the bot
+/// as off-home and bounced it through `/lobby` → `/play sb` (the SkyBlock Hub)
+/// in a loop instead of falling back to its own island.
+pub fn is_visit_failure_message(clean: &str) -> bool {
+    // A player quoting a refusal in public or private chat is not a warp failure.
+    if clean.contains(": ") && !clean.starts_with("Couldn't warp") {
+        return false;
+    }
+    let message = clean.to_lowercase();
+    const PHRASES: &[&str] = &[
+        "doesn't allow everyone to guest",
+        "doesn\u{2019}t allow everyone to guest",
+        "does not allow everyone to guest",
+        "couldn't warp you",
+        "could not warp you",
+        "couldn't warp",
+        "failed to warp",
+        "servers_did_not_accept",
+        "servers did not accept",
+        "you can't visit",
+        "you cannot visit",
+        "unable to visit",
+        "failed to visit",
+        "visit failed",
+        "no permission to visit",
+        "don't have permission to visit",
+        "do not have permission to visit",
+        "not on their island",
+        "isn't on their island",
+        "not on their private island",
+        "island is not available",
+        "island isn't available",
+        "island is currently unavailable",
+        "island currently unavailable",
+        "island is full",
+        "island is currently full",
+        "island you're trying to visit is full",
+        "island has reached the maximum",
+        "maximum number of guests",
+        "too many guests",
+        "couldn't find a player",
+        "could not find a player",
+        "couldn't find that player",
+        "player not found",
+        "is not online",
+        "isn't online",
+    ];
+    PHRASES.iter().any(|phrase| message.contains(phrase))
+}
+
 /// Record that a `/visit` was just attempted.
 pub fn note_attempt() {
     if let Ok(mut a) = LAST_ATTEMPT.write() {
@@ -123,5 +179,30 @@ mod tests {
         configure(None);
         assert!(configured_friend().is_none());
         assert!(active_friend().is_none());
+    }
+
+    #[test]
+    fn recognizes_visit_failure_messages() {
+        for line in [
+            "This island doesn't allow everyone to guest!",
+            "Couldn't warp you! Try again later. (SERVERS_DID_NOT_ACCEPT)",
+            "You cannot visit this player's island right now!",
+            "That player is not on their island!",
+            "This island is currently unavailable!",
+            "Couldn't find a player with that name!",
+            "The island you're trying to visit is full.",
+        ] {
+            assert!(is_visit_failure_message(line), "expected failure: {line}");
+        }
+        for line in [
+            "You are playing on profile: Apple",
+            "BIN Auction started for Hyperion!",
+            "Welcome to Hypixel SkyBlock!",
+            "Your island is now open to visitors!",
+            "Bob: This island is full!",
+            "You have permission to visit this island!",
+        ] {
+            assert!(!is_visit_failure_message(line), "false positive: {line}");
+        }
     }
 }

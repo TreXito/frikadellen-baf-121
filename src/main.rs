@@ -170,13 +170,27 @@ fn current_skyblock_area(lines: &[String]) -> Option<String> {
     })
 }
 
-/// The sidebar says the bot is home: its own island, or any island while
-/// visitfriend is active (a friend's island shows "⏣ <name>'s Island").
+/// Private-island area names Hypixel shows on the sidebar: own island, a
+/// friend's island ("⏣ <name>'s Island"), a co-op island, or a garden.
+fn is_private_island_area(area: &str) -> bool {
+    matches!(
+        area,
+        "Island" | "Private Island" | "Your Island" | "Garden" | "The Garden" | "Co-op" | "Coop"
+    ) || area.split_once("'s ").is_some_and(|(_, place)| {
+        matches!(
+            place,
+            "Island" | "Garden" | "Co-op" | "Coop" | "Co-op Island"
+        )
+    })
+}
+
+/// The sidebar says the bot is home: its own island, or any private island
+/// while visitfriend is active.
 fn sidebar_shows_home(lines: &[String]) -> bool {
     lines.iter().any(|l| l.contains("Your Island"))
         || (frikadellen_baf::visitfriend::active_friend().is_some()
             && current_skyblock_area(lines)
-                .map(|a| a.contains("Island"))
+                .map(|a| is_private_island_area(&a))
                 .unwrap_or(false))
 }
 
@@ -189,12 +203,17 @@ enum IslandRoute<'a> {
     PlaySkyblock,
 }
 
-/// `area` is the sidebar's ⏣ area, `None` outside SkyBlock. `island_miss`: the
-/// previous round's /is from that area did not reach the island, so the sidebar
-/// may be stale (limbo keeps the last one) and a real rejoin is needed.
-fn island_guard_route(area: Option<&str>, island_miss: bool) -> IslandRoute<'_> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IslandTarget {
+    Friend,
+    Own,
+}
+
+/// Only a failed /is suggests a stale sidebar in limbo. A failed
+/// /visit still leaves /is available even if chat already disabled visits.
+fn island_guard_route(area: Option<&str>, missed: Option<IslandTarget>) -> IslandRoute<'_> {
     match area {
-        Some(a) if !island_miss => IslandRoute::IslandCommand(a),
+        Some(a) if missed != Some(IslandTarget::Own) => IslandRoute::IslandCommand(a),
         _ => IslandRoute::PlaySkyblock,
     }
 }
@@ -3105,20 +3124,20 @@ async fn main() -> Result<()> {
                     }
 
                     // Friend-island visit refused. After we click the "Visit
-                    // player island" ender-eye, a friend who has guest visits
-                    // disabled answers with "Couldn't warp you!" /
-                    // "This island doesn't allow everyone to guest!". Only react
-                    // when we actually attempted a visit recently (so an
-                    // unrelated warp failure can't disable the feature), and only
-                    // while it's still active. Fall back to our own island for the
-                    // rest of the session and notify.
+                    // player island" ender-eye, Hypixel answers a refused visit
+                    // with a chat line ("Couldn't warp you!", "This island
+                    // doesn't allow everyone to guest!", player offline / not on
+                    // their island / island full). Only react when we actually
+                    // attempted a visit recently (so an unrelated warp failure
+                    // can't disable the feature), and only while it's still
+                    // active. Fall back to our own island for the rest of the
+                    // session and notify.
                     if let Some(friend) = frikadellen_baf::visitfriend::active_friend() {
                         // Only react to a warp failure that follows a visit WE
-                        // initiated in the last 20s, so an unrelated
+                        // initiated in the last 30s, so an unrelated
                         // "Couldn't warp you!" can't disable the feature.
-                        let is_visit_refusal = frikadellen_baf::visitfriend::recently_attempted(20)
-                            && (clean.contains("doesn't allow everyone to guest")
-                                || clean.contains("Couldn't warp you"));
+                        let is_visit_refusal = frikadellen_baf::visitfriend::recently_attempted(30)
+                            && frikadellen_baf::visitfriend::is_visit_failure_message(&clean);
                         if is_visit_refusal {
                             warn!(
                                 "[VisitFriend] {}'s island refused the bot — falling back to our own island for this session",
@@ -6983,7 +7002,7 @@ async fn main() -> Result<()> {
             // Consecutive guard rounds that did not end at home (drives backoff).
             let mut consecutive_rejoin_attempts: u32 = 0;
             // A /is sent from inside SkyBlock that did not land on the island.
-            let mut island_miss = false;
+            let mut island_miss = None;
             // Consecutive /play sb attempts that never reached SkyBlock.
             let mut transfer_stalls: u32 = 0;
 
@@ -7026,7 +7045,7 @@ async fn main() -> Result<()> {
 
                 if sidebar_shows_home(&lines) {
                     consecutive_rejoin_attempts = 0;
-                    island_miss = false;
+                    island_miss = None;
                     transfer_stalls = 0;
                     continue;
                 }
@@ -7085,18 +7104,41 @@ async fn main() -> Result<()> {
                             "[AFKHandler] In SkyBlock ({}) but off island — sending /is",
                             area
                         );
+                        // Chat may disable visits while we wait. Remember which
+                        // destination failed before deciding to leave SkyBlock.
+                        let target = if frikadellen_baf::visitfriend::active_friend().is_some() {
+                            IslandTarget::Friend
+                        } else {
+                            IslandTarget::Own
+                        };
                         command_queue_island.enqueue(
                             CommandType::GoToIsland,
                             CommandPriority::High,
                             false,
                         );
                         sleep(Duration::from_secs(15)).await;
-                        island_miss =
-                            !sidebar_shows_home(&bot_client_island.get_scoreboard_lines())
-                                && bot_client_island.state() == BotState::Idle;
+                        let missed = !sidebar_shows_home(&bot_client_island.get_scoreboard_lines())
+                            && bot_client_island.state() == BotState::Idle;
+                        island_miss = missed.then_some(target);
+                        if island_miss == Some(IslandTarget::Friend) {
+                            if let Some(friend) = frikadellen_baf::visitfriend::active_friend() {
+                                frikadellen_baf::visitfriend::disable_for_session();
+                                let msg = format!(
+                                    "§f[§4BAF§f]: §eCould not reach {}'s island, returning to our own island this session",
+                                    friend
+                                );
+                                print_mc_chat(&msg);
+                                let _ = chat_tx_island.send(msg);
+                                command_queue_island.enqueue(
+                                    CommandType::GoToIsland,
+                                    CommandPriority::High,
+                                    false,
+                                );
+                            }
+                        }
                     }
                     IslandRoute::PlaySkyblock => {
-                        island_miss = false;
+                        island_miss = None;
                         if transfer_stalls >= TRANSFER_STALL_RESTART_AFTER {
                             let baf_msg = format!(
                                 "§f[§4BAF§f]: §c/play sb stalled {} times — restarting for a fresh login",
@@ -8031,13 +8073,13 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        current_skyblock_area, is_ban_disconnect, is_direct_address, island_guard_route,
-        mark_activity, note_maintenance, parse_bz_list_flip_detail, parse_cofl_bz_h_total_profit,
-        parse_cofl_profit_response, parse_island_visitor, parse_name_mention, parse_short_number,
-        restore_flip_tracker, save_flip_tracker, secs_since_activity,
-        should_drop_bazaar_command_during_ah_pause, should_enqueue_periodic_auction_claim,
-        sidebar_shows_home, skyblock_in_maintenance, FlipTrackerMap, IslandRoute,
-        MAX_TRACKED_FLIP_AGE_SECS,
+        current_skyblock_area, is_ban_disconnect, is_direct_address, is_private_island_area,
+        island_guard_route, mark_activity, note_maintenance, parse_bz_list_flip_detail,
+        parse_cofl_bz_h_total_profit, parse_cofl_profit_response, parse_island_visitor,
+        parse_name_mention, parse_short_number, restore_flip_tracker, save_flip_tracker,
+        secs_since_activity, should_drop_bazaar_command_during_ah_pause,
+        should_enqueue_periodic_auction_claim, sidebar_shows_home, skyblock_in_maintenance,
+        FlipTrackerMap, IslandRoute, IslandTarget, MAX_TRACKED_FLIP_AGE_SECS,
     };
     use frikadellen_baf::types::{BotState, CommandType};
 
@@ -8067,7 +8109,7 @@ mod tests {
         ];
         assert_eq!(current_skyblock_area(&hub), Some("Village".to_string()));
         assert_eq!(
-            island_guard_route(current_skyblock_area(&hub).as_deref(), false),
+            island_guard_route(current_skyblock_area(&hub).as_deref(), None),
             IslandRoute::IslandCommand("Village")
         );
         let island = vec![" \u{e067} Your Island".to_string()];
@@ -8094,15 +8136,19 @@ mod tests {
     fn island_guard_sends_is_only_from_inside_skyblock() {
         // In the Hub after an evacuation: a plain /is, no server hop.
         assert_eq!(
-            island_guard_route(Some("Hub"), false),
+            island_guard_route(Some("Hub"), None),
+            IslandRoute::IslandCommand("Hub")
+        );
+        assert_eq!(
+            island_guard_route(Some("Hub"), Some(IslandTarget::Friend)),
             IslandRoute::IslandCommand("Hub")
         );
         // Main lobby or limbo: no ⏣ area, so rejoin SkyBlock first.
-        assert_eq!(island_guard_route(None, false), IslandRoute::PlaySkyblock);
+        assert_eq!(island_guard_route(None, None), IslandRoute::PlaySkyblock);
         // The last /is from "Hub" did not land (stale sidebar): rejoin instead
         // of sending /is again.
         assert_eq!(
-            island_guard_route(Some("Hub"), true),
+            island_guard_route(Some("Hub"), Some(IslandTarget::Own)),
             IslandRoute::PlaySkyblock
         );
     }
@@ -8111,6 +8157,13 @@ mod tests {
     fn home_is_the_own_island_sidebar() {
         let island = vec!["SKYBLOCK".to_string(), " ⏣ Your Island".to_string()];
         assert!(sidebar_shows_home(&island));
+        assert!(is_private_island_area("Bob's Island"));
+        assert!(is_private_island_area("Bob's Co-op"));
+        assert!(is_private_island_area("Garden"));
+        assert!(!is_private_island_area("Hub"));
+        assert!(!is_private_island_area("Village"));
+        assert!(!is_private_island_area("Garden House"));
+        assert!(!is_private_island_area("The Farming Islands"));
         let hub = vec!["SKYBLOCK".to_string(), " ⏣ Hub".to_string()];
         assert!(!sidebar_shows_home(&hub));
         let lobby = vec!["Rank: Default".to_string(), "Achievements: 0".to_string()];
