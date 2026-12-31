@@ -106,6 +106,7 @@ pub struct VpsStateUpdate {
 pub const FBAF_DEFAULT_SETTINGS: &str = r#"{
     "ingame_name": "",
     "multi_switch_time": 0,
+    "multi_auction_visit_hours": 0,
     "web_gui_port": 8080,
     "command_delay_ms": 500,
     "bed_spam_click_delay": 100,

@@ -2061,6 +2061,8 @@ const CONFIG_SCHEMA = [
      help:'Your Minecraft username. Comma-separate several accounts to rotate between them.'},
     {key:'multi_switch_time', group:'account', type:'float', label:'Account switch time (hours)', min:0, step:0.5,
      help:'Switch to the next account after this many hours. 0 disables the timer.'},
+    {key:'multi_auction_visit_hours', group:'account', type:'float', label:'Auction visit interval (hours)', min:0, step:0.01,
+     help:'Briefly visit another account to claim and relist auctions, then return. 0 disables visits.'},
     {key:'visitfriend', group:'account', type:'text', label:"Flip on a friend's island",
      help:"Their IGN. The bot visits them instead of going home. Empty = use its own island."},
 

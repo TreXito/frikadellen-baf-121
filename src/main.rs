@@ -1686,9 +1686,13 @@ async fn return_from_auction_visit(
     index_path: &std::path::Path,
     reason: &str,
 ) -> ! {
-    if !visit.begin_return() {
-        return std::future::pending().await;
+    if visit.begin_return() {
+        finish_auction_visit(visit, index_path, reason);
     }
+    std::future::pending().await
+}
+
+fn finish_auction_visit(visit: &AuctionVisit, index_path: &std::path::Path, reason: &str) -> ! {
     info!(
         "[AuctionVisit] {reason}; returning from {} to {}",
         visit.target, visit.home
