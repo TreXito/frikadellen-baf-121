@@ -52,65 +52,63 @@ pub fn take_account_switch(ign: &str) -> bool {
     matches
 }
 
-/// Active COFL license entries discovered from `/cofl licenses list` responses.
-/// Keyed by lowercase IGN, value = (global license index, tier). `NONE` tiers are
-/// kept so a known-unlicensed account can be distinguished from an unknown one.
-pub type LicenseMap = std::collections::HashMap<String, (u32, String)>;
-
-/// Return the active (non-NONE) license for `ign`, if known.
-pub fn active_license_for<'a>(map: &'a LicenseMap, ign: &str) -> Option<&'a (u32, String)> {
-    map.get(&ign.trim().to_lowercase())
-        .filter(|(_, tier)| !tier.eq_ignore_ascii_case("NONE"))
+/// An auction visit overrides the login account without changing account_index.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct AuctionVisit {
+    pub home: String,
+    pub target: String,
+    pub deadline: u64,
+    #[serde(skip)]
+    returning: std::sync::atomic::AtomicBool,
 }
 
-/// Decide whether a COFL license needs to be transferred to `target`.
-///
-/// If the target already has an active license, leave it alone. Otherwise move
-/// the current account's active license, if any. Returns `None` when no transfer
-/// is needed (target already licensed, or current has no active license).
-pub fn license_transfer_index(
-    map: &LicenseMap,
-    current_ign: &str,
-    target_ign: &str,
-) -> Option<u32> {
-    if active_license_for(map, target_ign).is_some() {
-        return None;
-    }
-    active_license_for(map, current_ign).map(|(idx, _)| *idx)
-}
-
-#[cfg(test)]
-mod license_tests {
-    use super::*;
-
-    fn map(entries: &[(&str, u32, &str)]) -> LicenseMap {
-        entries
-            .iter()
-            .map(|(ign, idx, tier)| (ign.to_lowercase(), (*idx, tier.to_string())))
-            .collect()
+impl AuctionVisit {
+    pub fn new(home: String, target: String, deadline: u64) -> Self {
+        Self {
+            home,
+            target,
+            deadline,
+            returning: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
-    #[test]
-    fn transfer_when_target_has_none() {
-        let m = map(&[("main", 1, "PREMIUM"), ("alt", 2, "NONE")]);
-        assert_eq!(license_transfer_index(&m, "Main", "ALT"), Some(1));
+    pub fn begin_return(&self) -> bool {
+        !self
+            .returning
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
     }
 
-    #[test]
-    fn keep_targets_own_license() {
-        let m = map(&[("main", 1, "PREMIUM"), ("alt", 2, "STARTER_PREMIUM")]);
-        assert_eq!(license_transfer_index(&m, "main", "alt"), None);
+    fn path(account_index_path: &std::path::Path) -> PathBuf {
+        account_index_path.with_file_name("auction_visit.json")
     }
 
-    #[test]
-    fn no_transfer_when_current_unlicensed() {
-        let m = map(&[("main", 1, "NONE"), ("alt", 2, "NONE")]);
-        assert_eq!(license_transfer_index(&m, "main", "alt"), None);
+    pub fn load(account_index_path: &std::path::Path) -> Option<Self> {
+        let path = Self::path(account_index_path);
+        match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(visit) => Some(visit),
+                Err(err) => {
+                    tracing::warn!("[AuctionVisit] Invalid visit marker: {err}");
+                    None
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                tracing::warn!("[AuctionVisit] Could not read visit marker: {err}");
+                None
+            }
+        }
     }
 
-    #[test]
-    fn unknown_target_falls_back_to_current_active() {
-        let m = map(&[("main", 1, "PREMIUM")]);
-        assert_eq!(license_transfer_index(&m, "main", "newalt"), Some(1));
+    pub fn save(&self, account_index_path: &std::path::Path) -> anyhow::Result<()> {
+        let path = Self::path(account_index_path);
+        let temp = path.with_extension("tmp");
+        std::fs::write(&temp, serde_json::to_vec(self)?)?;
+        std::fs::rename(temp, path)?;
+        Ok(())
+    }
+
+    pub fn clear(account_index_path: &std::path::Path) -> std::io::Result<()> {
+        std::fs::remove_file(Self::path(account_index_path))
     }
 }

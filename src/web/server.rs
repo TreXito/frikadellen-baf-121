@@ -49,6 +49,7 @@ pub struct WebSharedState {
     pub ingame_names: Vec<String>,
     pub current_account_index: usize,
     pub account_index_path: std::path::PathBuf,
+    pub account_transition: Arc<std::sync::atomic::AtomicBool>,
     /// Broadcast channel for chat messages flowing to web clients.
     pub chat_tx: broadcast::Sender<String>,
     /// Port this panel is served on. Part of the session cookie name and of the
@@ -78,10 +79,6 @@ pub struct WebSharedState {
     pub hypixel_api_key: Option<String>,
     /// Auto-detected COFL license index for the current IGN (0 = none detected).
     pub detected_cofl_license: Arc<std::sync::atomic::AtomicU32>,
-    /// Known COFL license entries for every configured account (lowercase IGN →
-    /// (global index, tier)). Used to avoid transferring a license onto an
-    /// account that already has its own active license.
-    pub cofl_licenses: Arc<std::sync::Mutex<crate::session::LicenseMap>>,
     /// Shared profit tracker for AH and Bazaar realized profits.
     pub profit_tracker: Arc<crate::profit::ProfitTracker>,
     /// Session-only anonymize toggle for the web panel (defaults to OFF).
@@ -1408,6 +1405,15 @@ async fn switch_account(
         return (StatusCode::BAD_REQUEST, "Invalid account index");
     }
 
+    if s.account_transition
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return (
+            StatusCode::CONFLICT,
+            "An account switch is already in progress",
+        );
+    }
+
     let next_name = &s.ingame_names[payload.index];
     info!(
         "[WebGUI] Switching to account {} ({}) via web panel",
@@ -1428,45 +1434,16 @@ async fn switch_account(
         .chat_tx
         .send(format!("[BAF Web] Switching to account {}...", next_name));
 
-    // Transfer a COFL license only when the target account has no active
-    // license of its own. Accounts with separate licenses keep them.
-    let current_name = s
-        .ingame_names
-        .get(s.current_account_index)
-        .cloned()
-        .unwrap_or_default();
-    let license_index = {
-        let map = s.cofl_licenses.lock().ok();
-        match map.as_ref() {
-            Some(m) if crate::session::active_license_for(m, next_name).is_some() => {
-                info!(
-                    "[WebGUI] Target {} already has an active license — not transferring",
-                    next_name
-                );
-                None
-            }
-            Some(m) => {
-                crate::session::license_transfer_index(m, &current_name, next_name).or_else(|| {
-                    let detected = s
-                        .detected_cofl_license
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    (detected > 0).then_some(detected)
-                })
-            }
-            None => {
-                let detected = s
-                    .detected_cofl_license
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                (detected > 0).then_some(detected)
-            }
-        }
-    };
+    // Transfer the COFL license to the next account before restarting.
+    let license_index = s
+        .detected_cofl_license
+        .load(std::sync::atomic::Ordering::Relaxed);
     let ws = s.ws_client.clone();
     let target_name = next_name.clone();
 
     // Restart the process with the new account index.
     tokio::spawn(async move {
-        if let Some(license_index) = license_index {
+        if license_index > 0 {
             if let Err(e) = ws.transfer_license(license_index, &target_name).await {
                 warn!("[WebGUI] Failed to transfer license: {}", e);
             }

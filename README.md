@@ -293,10 +293,20 @@ To rotate between multiple accounts:
 
 Set `multi_switch_time = 0` or leave it unset to disable the timer.
 
-Switching happens between sessions: the incoming account runs the startup
-collection pass (claims sold and expired auctions) and then uploads its inventory
-to COFL and requests `sellinventory`, so items carried over from its last session
-are relisted and stay buyable instead of sitting unlisted until they expire.
+To keep the other accounts' auctions available between their normal sessions,
+set `multi_auction_visit_hours` to an interval shorter than the rotation:
+
+```toml
+multi_switch_time = 6.0
+multi_auction_visit_hours = 2.0
+```
+
+Every two hours of the active session, the bot briefly logs into another
+configured account, claims its auctions, and asks Coflnet to relist items from
+its inventory. Once the listing queue drains, the bot returns to the original
+account and resumes its session. An unsuccessful visit returns within five
+minutes. Use accounts that have already signed in to Microsoft and Coflnet.
+This option requires a Coflnet primary socket and is off by default (`0`).
 
 ---
 
@@ -370,7 +380,8 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `ingame_name` | string | — | Minecraft username(s), comma-separated for multi-account |
-| `multi_switch_time` | float | `0` | Hours between account switches (0 = disabled timer). Each switch claims sold/expired auctions and relists inventory on the incoming account |
+| `multi_switch_time` | float | `0` | Hours between regular account rotations (0 = disabled) |
+| `multi_auction_visit_hours` | float | `0` | Active session hours between temporary auction-only visits (0 = disabled, minimum one minute) |
 | `web_gui_port` | integer | `8080` | Port for the web control panel |
 | `web_gui_password` | string | random | Password for the web panel. Generated on first run; cannot be empty |
 | `enable_console_input` | boolean | `true` | Allow typing commands in the terminal |
