@@ -86,9 +86,14 @@ pub struct Config {
 
     /// Time in hours after which the bot switches to the next account in `ingame_name`.
     /// Only used when multiple accounts are specified. E.g. `multi_switch_time = 12.0`
-    /// means switch accounts every 12 hours. Set to `0` to disable automatic switching.
+    /// means switch accounts every 12 hours. Set to `0` to disable the timer.
     #[serde(default, with = "opt_f64_as_zero")]
     pub multi_switch_time: Option<f64>,
+
+    /// Hours of active session time between auction-only visits to other accounts.
+    /// Set to 0 to disable temporary visits.
+    #[serde(default, with = "opt_f64_as_zero")]
+    pub multi_auction_visit_hours: Option<f64>,
 
     // ═══════════════════════ Coflnet connection ════════════════════
     #[serde(default = "default_websocket_url")]
@@ -665,6 +670,7 @@ impl Default for Config {
             // Account
             ingame_name: None,
             multi_switch_time: None,
+            multi_auction_visit_hours: None,
             // Coflnet connection
             websocket_url: default_websocket_url(),
             multisocket_urls: Vec::new(),
@@ -1151,6 +1157,18 @@ mod tests {
         let config: Config =
             toml::from_str("multi_switch_time = 12.0").expect("config should parse");
         assert_eq!(config.multi_switch_time, Some(12.0));
+    }
+
+    #[test]
+    fn auction_visits_require_opt_in() {
+        let config: Config = toml::from_str("multi_switch_time = 6.0").unwrap();
+        assert_eq!(config.multi_auction_visit_hours, None);
+
+        let config: Config = toml::from_str("multi_auction_visit_hours = 2.0").unwrap();
+        assert_eq!(config.multi_auction_visit_hours, Some(2.0));
+
+        let config: Config = toml::from_str("multi_auction_visit_hours = 0.0").unwrap();
+        assert_eq!(config.multi_auction_visit_hours, None);
     }
 
     #[test]

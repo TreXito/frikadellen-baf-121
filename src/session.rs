@@ -51,3 +51,64 @@ pub fn take_account_switch(ign: &str) -> bool {
     }
     matches
 }
+
+/// An auction visit overrides the login account without changing account_index.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct AuctionVisit {
+    pub home: String,
+    pub target: String,
+    pub deadline: u64,
+    #[serde(skip)]
+    returning: std::sync::atomic::AtomicBool,
+}
+
+impl AuctionVisit {
+    pub fn new(home: String, target: String, deadline: u64) -> Self {
+        Self {
+            home,
+            target,
+            deadline,
+            returning: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn begin_return(&self) -> bool {
+        !self
+            .returning
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn path(account_index_path: &std::path::Path) -> PathBuf {
+        account_index_path.with_file_name("auction_visit.json")
+    }
+
+    pub fn load(account_index_path: &std::path::Path) -> Option<Self> {
+        let path = Self::path(account_index_path);
+        match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(visit) => Some(visit),
+                Err(err) => {
+                    tracing::warn!("[AuctionVisit] Invalid visit marker: {err}");
+                    None
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                tracing::warn!("[AuctionVisit] Could not read visit marker: {err}");
+                None
+            }
+        }
+    }
+
+    pub fn save(&self, account_index_path: &std::path::Path) -> anyhow::Result<()> {
+        let path = Self::path(account_index_path);
+        let temp = path.with_extension("tmp");
+        std::fs::write(&temp, serde_json::to_vec(self)?)?;
+        std::fs::rename(temp, path)?;
+        Ok(())
+    }
+
+    pub fn clear(account_index_path: &std::path::Path) -> std::io::Result<()> {
+        std::fs::remove_file(Self::path(account_index_path))
+    }
+}

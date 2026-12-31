@@ -379,6 +379,9 @@ pub enum CommandType {
     },
     PurchaseAuction {
         flip: Flip,
+        /// Monotonic local time when the flip arrived from COFL/the finder.
+        /// Buy speed is the full receive → "Putting coins in escrow" elapsed time.
+        received_at: std::time::Instant,
     },
     SendChat {
         message: String,

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use dialoguer::{Confirm, Input};
+use frikadellen_baf::session::AuctionVisit;
 use frikadellen_baf::utils::restart_process;
 use frikadellen_baf::{
     bot::BotClient,
@@ -1677,6 +1678,69 @@ fn clear_session_time(path: &std::path::Path, ign: &str) {
     }
 }
 
+const AUCTION_VISIT_MAX_SECS: u64 = 5 * 60;
+const AUCTION_VISIT_LISTING_QUIET: Duration = Duration::from_secs(8);
+
+async fn return_from_auction_visit(
+    visit: &AuctionVisit,
+    index_path: &std::path::Path,
+    reason: &str,
+) -> ! {
+    if visit.begin_return() {
+        finish_auction_visit(visit, index_path, reason);
+    }
+    std::future::pending().await
+}
+
+fn finish_auction_visit(visit: &AuctionVisit, index_path: &std::path::Path, reason: &str) -> ! {
+    info!(
+        "[AuctionVisit] {reason}; returning from {} to {}",
+        visit.target, visit.home
+    );
+    let finished = AuctionVisit::new(visit.home.clone(), visit.target.clone(), 0);
+    if let Err(err) = finished.save(index_path) {
+        warn!("[AuctionVisit] Could not finish visit marker: {err}");
+        if let Err(err) = AuctionVisit::clear(index_path) {
+            warn!("[AuctionVisit] Could not clear visit marker: {err}");
+        }
+    }
+    restart_process()
+}
+
+async fn list_auction_visit_inventory(
+    ws: &CoflWebSocket,
+    bot: &BotClient,
+    queue: &frikadellen_baf::state::CommandQueue,
+    listing_activity: &Mutex<Option<Instant>>,
+) -> anyhow::Result<()> {
+    let inventory = bot
+        .get_cached_inventory_json()
+        .ok_or_else(|| anyhow::anyhow!("inventory unavailable after startup"))?;
+    let upload = serde_json::json!({"type": "uploadInventory", "data": inventory});
+    ws.send_message(&upload.to_string()).await?;
+    sleep(Duration::from_millis(600)).await;
+
+    let request = serde_json::json!({"type": "sellinventory", "data": serde_json::to_string("")?});
+    *listing_activity.lock().unwrap() = Some(Instant::now());
+    ws.send_message(&request.to_string()).await?;
+    info!("[AuctionVisit] Requested listings for the visiting account");
+
+    // COFL sends individual createAuction messages. Allow a quiet response
+    // window and let the existing processor finish the last listing.
+    loop {
+        sleep(Duration::from_millis(250)).await;
+        if listing_activity
+            .lock()
+            .unwrap()
+            .is_some_and(|last| last.elapsed() >= AUCTION_VISIT_LISTING_QUIET)
+            && queue.is_empty()
+            && matches!(bot.state(), frikadellen_baf::types::BotState::Idle)
+        {
+            return Ok(());
+        }
+    }
+}
+
 /// Print a colorful ANSI startup banner to the terminal.
 fn print_startup_banner() {
     const C: &str = "\x1b[96m"; // aqua
@@ -1845,7 +1909,49 @@ async fn main() -> Result<()> {
         0
     };
 
+    let home_name = &ingame_names[current_account_index];
+    let visit_marker = AuctionVisit::load(&account_index_path);
+    let visit_account_index = visit_marker.as_ref().and_then(|visit| {
+        if config.multi_auction_visit_hours.is_none()
+            || !visit.home.eq_ignore_ascii_case(home_name)
+            || visit.deadline <= unix_now()
+        {
+            return None;
+        }
+        ingame_names.iter().position(|name| {
+            name.eq_ignore_ascii_case(&visit.target) && !name.eq_ignore_ascii_case(home_name)
+        })
+    });
+    let returned_from_visit = visit_account_index.is_none()
+        && visit_marker
+            .as_ref()
+            .is_some_and(|visit| visit.home.eq_ignore_ascii_case(home_name));
+    let auction_visit = if visit_account_index.is_some() {
+        visit_marker.map(Arc::new)
+    } else {
+        if visit_marker.is_some() {
+            if let Err(err) = AuctionVisit::clear(&account_index_path) {
+                warn!("[AuctionVisit] Could not clear visit marker: {err}");
+            }
+        }
+        None
+    };
+    let visiting_auctions = auction_visit.is_some();
+    let account_transition = Arc::new(AtomicBool::new(visiting_auctions));
+    let current_account_index = visit_account_index.unwrap_or(current_account_index);
     let ingame_name = ingame_names[current_account_index].clone();
+    if let Some(visit) = auction_visit.clone() {
+        let index_path = account_index_path.clone();
+        let remaining = visit.deadline.saturating_sub(unix_now());
+        tokio::spawn(async move {
+            sleep(Duration::from_secs(remaining)).await;
+            return_from_auction_visit(&visit, &index_path, "Visit timed out").await;
+        });
+        info!(
+            "[AuctionVisit] Logging into {} to claim and relist auctions",
+            ingame_name
+        );
+    }
 
     // Parse and store the SOCKS5 proxy for every game-adjacent connection:
     // Minecraft + Mojang session auth + Hypixel/Mojang HTTP. Must happen
@@ -1899,7 +2005,7 @@ async fn main() -> Result<()> {
         } else if let Some(entry) = times.get(&ingame_name) {
             let now = unix_now();
             let gap = now.saturating_sub(entry.saved_at);
-            if gap <= MAX_SESSION_GAP_SECS || after_rest_break {
+            if gap <= MAX_SESSION_GAP_SECS || after_rest_break || returned_from_visit {
                 entry.secs
             } else {
                 info!(
@@ -2000,12 +2106,16 @@ async fn main() -> Result<()> {
     // when bazaar flipping is disabled the bot must not run the destructive
     // startup order management or auto-manage orders on fills — it only checks
     // existing orders.  The web panel can still toggle these at runtime.
-    let enable_ah_flips = Arc::new(AtomicBool::new(config.enable_ah_flips));
-    let enable_bazaar_flips = Arc::new(AtomicBool::new(config.enable_bazaar_flips));
+    let enable_ah_flips = Arc::new(AtomicBool::new(
+        config.enable_ah_flips && !visiting_auctions,
+    ));
+    let enable_bazaar_flips = Arc::new(AtomicBool::new(
+        config.enable_bazaar_flips && !visiting_auctions,
+    ));
     // Transient pause flag flipped by the web panel's Disconnect button.
     // When true the COFL WS event loop below drops incoming flips instead
     // of queueing them.  Cleared by the Connect button (or process restart).
-    let flip_intake_paused = Arc::new(AtomicBool::new(false));
+    let flip_intake_paused = Arc::new(AtomicBool::new(visiting_auctions));
     let anonymize_webhook_name = Arc::new(AtomicBool::new(false));
     // Flip-intake diagnostics — records why incoming flips are dropped so the
     // panel and `/ping` can answer "why am I not getting flips?".
@@ -2109,13 +2219,28 @@ async fn main() -> Result<()> {
     info!("Connecting to Coflnet WebSocket...");
 
     // Connect to Coflnet WebSocket
-    let (ws_client, ws_rx_primary) = CoflWebSocket::connect(
+    let ws_connection = CoflWebSocket::connect(
         config.websocket_url.clone(),
         ingame_name.clone(),
         VERSION.to_string(),
         session_id.clone(),
     )
-    .await?;
+    .await;
+    if let (Err(err), Some(visit)) = (&ws_connection, &auction_visit) {
+        warn!("[AuctionVisit] Coflnet connection failed: {err}");
+        return_from_auction_visit(visit, &account_index_path, "Connection failed").await;
+    }
+    let (ws_client, ws_rx_primary) = ws_connection?;
+    if ws_client.is_finder() {
+        if let Some(visit) = &auction_visit {
+            return_from_auction_visit(
+                visit,
+                &account_index_path,
+                "Coflnet is required for relisting",
+            )
+            .await;
+        }
+    }
 
     info!("WebSocket connected successfully");
 
@@ -2383,7 +2508,7 @@ async fn main() -> Result<()> {
     // When multi-account is enabled, request the COFL licenses list at startup
     // searching by the current account's IGN so we get its global license index.
     // Delay slightly to let the WS authenticate first.
-    if ingame_names.len() > 1 {
+    if ingame_names.len() > 1 && !visiting_auctions {
         let ws_license = ws_client.clone();
         let current_ign = ingame_name.clone();
         tokio::spawn(async move {
@@ -2409,7 +2534,11 @@ async fn main() -> Result<()> {
     // Initialize bot client (not connected yet — web server starts first so
     // the chat GUI is available during Microsoft auth)
     let mut bot_client = BotClient::new();
-    bot_client.set_auto_cookie_hours(config.auto_cookie);
+    bot_client.set_auto_cookie_hours(if visiting_auctions {
+        0
+    } else {
+        config.auto_cookie
+    });
     bot_client.bedtiming = config.bedtiming_enabled();
     // Ping-adaptive bed timing is an operator opt-in in config.toml (and the
     // web panel). A backend control command may still override it live.
@@ -2603,6 +2732,7 @@ async fn main() -> Result<()> {
                 .map(|e| {
                     e.saved_at == 0
                         || after_rest_break
+                        || returned_from_visit
                         || unix_now().saturating_sub(e.saved_at) <= MAX_SESSION_GAP_SECS
                 })
                 .unwrap_or(false);
@@ -2750,6 +2880,7 @@ async fn main() -> Result<()> {
             ingame_names: ingame_names.clone(),
             current_account_index,
             account_index_path: account_index_path.clone(),
+            account_transition: account_transition.clone(),
             chat_tx: chat_tx.clone(),
             panel_port: config.web_gui_port,
             web_gui_password: std::sync::Arc::new(std::sync::RwLock::new(
@@ -2992,6 +3123,11 @@ async fn main() -> Result<()> {
             }
         }
         if let Some(err) = last_err {
+            if let Some(visit) = &auction_visit {
+                warn!("[AuctionVisit] Minecraft login failed: {err}");
+                return_from_auction_visit(visit, &account_index_path, "Minecraft login failed")
+                    .await;
+            }
             error!(
                 "All {} auth attempts failed (last error: {}) — restarting process",
                 AUTH_MAX_RETRIES, err
@@ -3019,6 +3155,14 @@ async fn main() -> Result<()> {
             restart_process();
         }
     }
+
+    let visit_listing_activity = Arc::new(Mutex::new(None));
+    let visit_listing_activity_events = visit_listing_activity.clone();
+    let auction_visit_events = auction_visit.clone();
+    let auction_visit_path_events = account_index_path.clone();
+    let auction_visit_queue_events = command_queue.clone();
+    let auction_visit_tracker_path = flip_tracker_path.clone();
+    let visit_listing_started = AtomicBool::new(false);
 
     // Spawn bot event handler
     let bot_client_clone = bot_client.clone();
@@ -3387,6 +3531,14 @@ async fn main() -> Result<()> {
                         } else {
                             error!("Ban detected (notification suppressed) — terminating process");
                         }
+                        if let Some(visit) = &auction_visit_events {
+                            return_from_auction_visit(
+                                visit,
+                                &auction_visit_path_events,
+                                "Visiting account was disconnected",
+                            )
+                            .await;
+                        }
                         // Terminate immediately so we don't reconnect and re-send the webhook
                         std::process::exit(1);
                     }
@@ -3395,6 +3547,14 @@ async fn main() -> Result<()> {
                     warn!("Bot kicked: {}", reason);
                 }
                 frikadellen_baf::bot::BotEvent::NoCookieDetected => {
+                    if let Some(visit) = &auction_visit_events {
+                        return_from_auction_visit(
+                            visit,
+                            &auction_visit_path_events,
+                            "Visiting account needs a booster cookie",
+                        )
+                        .await;
+                    }
                     error!("No booster cookie detected — sending webhook and terminating process");
                     if let Some(webhook_url) = config_for_events.active_webhook_url() {
                         frikadellen_baf::webhook::send_webhook_no_cookie(
@@ -3492,6 +3652,34 @@ async fn main() -> Result<()> {
                                 );
                             }
                         });
+                    }
+                    if let Some(visit) = &auction_visit_events {
+                        let visit = visit.clone();
+                        let index_path = auction_visit_path_events.clone();
+                        let ws = ws_client_for_events.clone();
+                        let bot = bot_client_clone.clone();
+                        let queue = auction_visit_queue_events.clone();
+                        let activity = visit_listing_activity_events.clone();
+                        if !visit_listing_started.swap(true, Ordering::SeqCst) {
+                            let tracker = flip_tracker_events.clone();
+                            let tracker_path = auction_visit_tracker_path.clone();
+                            tokio::spawn(async move {
+                                let reason = match list_auction_visit_inventory(
+                                    &ws, &bot, &queue, &activity,
+                                )
+                                .await
+                                {
+                                    Ok(()) => "Listing queue drained",
+                                    Err(err) => {
+                                        warn!("[AuctionVisit] Could not request relisting: {err}");
+                                        "Listing request failed"
+                                    }
+                                };
+                                save_flip_tracker(&tracker_path, &visit.target, &tracker);
+                                return_from_auction_visit(&visit, &index_path, reason).await;
+                            });
+                        }
+                        continue;
                     }
                     // Send startup complete webhook
                     if let Some(webhook_url) = config_for_events.active_webhook_url() {
@@ -4591,6 +4779,14 @@ async fn main() -> Result<()> {
         use frikadellen_baf::websocket::CoflEvent;
 
         while let Some(event) = ws_rx.recv().await {
+            if visiting_auctions
+                && !matches!(
+                    &event,
+                    CoflEvent::CreateAuction(_) | CoflEvent::GetInventory
+                )
+            {
+                continue;
+            }
             // Self-heal the auth latch. COFL_LOGGED_IN is the global truth and is
             // stored BEFORE the Authenticated event is queued, so if it is set the
             // session IS authenticated even if the event never reached this loop
@@ -4730,11 +4926,11 @@ async fn main() -> Result<()> {
                     // Store flip in tracker keyed by its auction id so ItemPurchased /
                     // ItemSold webhooks can include profit without two same-name flips
                     // colliding.
+                    let received_at = Instant::now();
                     match flip_tracker_key(&flip) {
                         Some(key) => {
                             if let Ok(mut tracker) = flip_tracker_ws.lock() {
-                                let now = Instant::now();
-                                tracker.insert(key, (flip.clone(), 0, now, now));
+                                tracker.insert(key, (flip.clone(), 0, received_at, received_at));
                             }
                         }
                         None => {
@@ -4745,13 +4941,11 @@ async fn main() -> Result<()> {
                         }
                     }
 
-                    // Queue the flip command
-                    // Buy-speed start time is now set in execute_command when
-                    // /viewauction is sent, so the measurement covers the
-                    // relevant path: command-send → coins-in-escrow.
+                    // Queue the flip command. Buy speed is the FULL receive →
+                    // escrow time, so carry the flip's receipt instant with it.
                     flip_diag_ws.record_accepted();
                     command_queue_clone.enqueue(
-                        CommandType::PurchaseAuction { flip },
+                        CommandType::PurchaseAuction { flip, received_at },
                         CommandPriority::Critical,
                         false, // Not interruptible
                     );
@@ -5501,6 +5695,13 @@ async fn main() -> Result<()> {
                     );
                 }
                 CoflEvent::CreateAuction(data) => {
+                    if visiting_auctions {
+                        let mut activity = visit_listing_activity.lock().unwrap();
+                        let Some(last) = activity.as_mut() else {
+                            continue;
+                        };
+                        *last = Instant::now();
+                    }
                     info!("Processing createAuction request");
                     // Parse the auction data
                     match serde_json::from_str::<serde_json::Value>(&data) {
@@ -6007,6 +6208,19 @@ async fn main() -> Result<()> {
             if let Some(cmd) = command_queue_processor.start_current() {
                 debug!("Processing command: {:?}", cmd.command_type);
 
+                if visiting_auctions
+                    && !matches!(
+                        cmd.command_type,
+                        frikadellen_baf::types::CommandType::ClaimSoldItem
+                            | frikadellen_baf::types::CommandType::ClaimPurchasedItem
+                            | frikadellen_baf::types::CommandType::SellToAuction { .. }
+                            | frikadellen_baf::types::CommandType::GoToIsland
+                    )
+                {
+                    command_queue_processor.complete_current();
+                    continue;
+                }
+
                 // During startup, only allow startup-essential commands through.
                 // All other commands are deferred until startup completes to avoid
                 // sending chat commands (e.g. /ah, /bz) while still in the lobby.
@@ -6099,7 +6313,7 @@ async fn main() -> Result<()> {
                     // Not in selling mode — reset the timer
                     selling_mode_since = None;
                 }
-                if bot_client_clone.is_inventory_full() {
+                if bot_client_clone.is_inventory_full() && !visiting_auctions {
                     let is_selling_cmd = matches!(
                         cmd.command_type,
                         frikadellen_baf::types::CommandType::SellToAuction { .. }
@@ -7308,13 +7522,100 @@ async fn main() -> Result<()> {
         });
     }
 
+    // Visits follow the active session clock so returning from a visit does
+    // not postpone regular rotation or immediately schedule the same visit.
+    let visit_hours = config.multi_auction_visit_hours.filter(|hours| {
+        hours.is_finite() && !visiting_auctions && !ws_client.is_finder() && ingame_names.len() > 1
+    });
+    if let Some(hours) = visit_hours {
+        let interval_secs = (hours * 3600.0).max(60.0) as u64;
+        let rotation_secs = config
+            .multi_switch_time
+            .map(|hours| (hours * 3600.0) as u64);
+        let rotation_due = rotation_secs.unwrap_or(u64::MAX);
+        let index_path = account_index_path.clone();
+        let home = ingame_name.clone();
+        let names = ingame_names.clone();
+        let bot = bot_client.clone();
+        let queue = command_queue.clone();
+        let macro_pause = macro_paused.clone();
+        let pause_intake = flip_intake_paused.clone();
+        let profit = profit_tracker.clone();
+        let profit_path = profit_path.clone();
+        let session_path = session_times_path.clone();
+        let tracked = flip_tracker.clone();
+        let tracked_path = flip_tracker_path.clone();
+        let account_transition = account_transition.clone();
+        tokio::spawn(async move {
+            loop {
+                let elapsed = previous_session_secs + session_start.elapsed().as_secs();
+                let visit_number = elapsed / interval_secs;
+                let due = elapsed.saturating_add(interval_secs - elapsed % interval_secs);
+                if due >= rotation_due {
+                    return;
+                }
+                sleep(Duration::from_secs(due - elapsed)).await;
+                let offset = 1 + (visit_number % (names.len() as u64 - 1)) as usize;
+                let target = &names[(current_account_index + offset) % names.len()];
+                if home.eq_ignore_ascii_case(target) {
+                    continue;
+                }
+                if macro_pause.load(Ordering::Relaxed) || pause_intake.swap(true, Ordering::SeqCst)
+                {
+                    continue;
+                }
+                let ready = tokio::time::timeout(
+                    Duration::from_secs(30).min(Duration::from_secs(rotation_due - due)),
+                    async {
+                        while !queue.is_empty()
+                            || bot.state() != frikadellen_baf::types::BotState::Idle
+                        {
+                            sleep(Duration::from_millis(250)).await;
+                        }
+                    },
+                )
+                .await;
+                if ready.is_err()
+                    || macro_pause.load(Ordering::Relaxed)
+                    || skyblock_in_maintenance()
+                {
+                    pause_intake.store(false, Ordering::Relaxed);
+                    info!("[AuctionVisit] Skipped visit to {target}; active account unavailable");
+                    continue;
+                }
+                if account_transition.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                save_session_time(
+                    &session_path,
+                    &home,
+                    previous_session_secs + session_start.elapsed().as_secs(),
+                );
+                save_profit_stats(&profit_path, &home, &profit);
+                save_flip_tracker(&tracked_path, &home, &tracked);
+                let visit = AuctionVisit::new(
+                    home.clone(),
+                    target.clone(),
+                    unix_now() + AUCTION_VISIT_MAX_SECS,
+                );
+                if let Err(err) = visit.save(&index_path) {
+                    account_transition.store(false, Ordering::Relaxed);
+                    pause_intake.store(false, Ordering::Relaxed);
+                    warn!("[AuctionVisit] Could not start visit: {err}");
+                    continue;
+                }
+                restart_process();
+            }
+        });
+    }
+
     // Automatic account switching timer.
     // When multiple accounts are configured and `multi_switch_time` is set, switch to the
     // next account after the specified number of hours by persisting the next account index
     // and restarting the process.
     // Subtract previously accumulated session time so the timer continues from where
     // it left off after a restart (e.g. humanization break, manual restart, crash).
-    if ingame_names.len() > 1 {
+    if !visiting_auctions && ingame_names.len() > 1 {
         if let Some(switch_hours) = config.multi_switch_time {
             let switch_secs = (switch_hours * 3600.0) as u64;
             let remaining_secs = switch_secs.saturating_sub(previous_session_secs);
@@ -7326,6 +7627,7 @@ async fn main() -> Result<()> {
             let ws_switch = ws_client.clone();
             let session_times_path_switch = session_times_path.clone();
             let ign_switch = ingame_name.clone();
+            let account_transition = account_transition.clone();
             if remaining_secs == 0 {
                 info!(
                     "[AccountSwitch] Session time ({:.1}h) already exceeds switch threshold ({:.1}h) — will switch after 30s startup grace",
@@ -7347,6 +7649,9 @@ async fn main() -> Result<()> {
                     remaining_secs
                 };
                 sleep(Duration::from_secs(delay)).await;
+                if account_transition.swap(true, Ordering::SeqCst) {
+                    return;
+                }
                 info!(
                     "[AccountSwitch] Switch time reached — switching to account {} ({})",
                     next_index + 1,
@@ -7457,7 +7762,7 @@ async fn main() -> Result<()> {
     // Profit totals are saved in the same tick: previously they were only written
     // on humanization rest breaks, so any other restart reset profit to 0 while
     // uptime survived.
-    {
+    if !visiting_auctions {
         let session_times_path_save = session_times_path.clone();
         let ign_save = ingame_name.clone();
         let started_save = std::time::Instant::now();
@@ -7519,7 +7824,7 @@ async fn main() -> Result<()> {
     // Stealth mode swaps this nap-shaped cadence for session pacing: online
     // spans and offline gaps drawn from their own ranges, plus a daily online
     // budget that closes the day with a real night off instead of another nap.
-    if config.humanization_enabled || config.stealth_enabled {
+    if !visiting_auctions && (config.humanization_enabled || config.stealth_enabled) {
         let stealth = config.stealth_enabled;
         let stealth_day_sched = stealth_day.clone();
         let chat_tx_human = chat_tx.clone();
@@ -7714,7 +8019,7 @@ async fn main() -> Result<()> {
     // breaks disabled. `minutes == 0` picks a random length from the
     // humanization config range. Unlike the scheduler it does NOT defer
     // while the macro is paused: an explicit request starts the break now.
-    {
+    if !visiting_auctions {
         let chat_tx_break = chat_tx.clone();
         let ign_break = ingame_name.clone();
         let webhook_url_break = config.active_webhook_url().map(|s| s.to_string());
@@ -7846,7 +8151,7 @@ async fn main() -> Result<()> {
                     .map(|u| u.trim().to_string())
                     .find(|u| !u.is_empty() && !u.contains("coflnet") && !u.contains("/modsocket"))
             });
-        if config.finder_auto_list {
+        if config.finder_auto_list && !visiting_auctions {
             if let Some(url) = finder_list_url {
                 let token = config.finder_ws_token.clone().unwrap_or_default();
                 let bc = bot_client.clone();
@@ -8057,6 +8362,10 @@ async fn main() -> Result<()> {
     // Wait until Ctrl+C (SIGINT) is received
     tokio::signal::ctrl_c().await?;
     info!("Received Ctrl+C — shutting down BAF...");
+    if visiting_auctions {
+        AuctionVisit::clear(&account_index_path)?;
+        return Ok(());
+    }
     // Save final session time and profit before exit.
     let total_secs = previous_session_secs + session_start.elapsed().as_secs();
     save_session_time(&session_times_path, &ingame_name, total_secs);

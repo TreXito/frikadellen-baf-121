@@ -49,6 +49,7 @@ pub struct WebSharedState {
     pub ingame_names: Vec<String>,
     pub current_account_index: usize,
     pub account_index_path: std::path::PathBuf,
+    pub account_transition: Arc<std::sync::atomic::AtomicBool>,
     /// Broadcast channel for chat messages flowing to web clients.
     pub chat_tx: broadcast::Sender<String>,
     /// Port this panel is served on. Part of the session cookie name and of the
@@ -1402,6 +1403,15 @@ async fn switch_account(
     }
     if payload.index >= s.ingame_names.len() {
         return (StatusCode::BAD_REQUEST, "Invalid account index");
+    }
+
+    if s.account_transition
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return (
+            StatusCode::CONFLICT,
+            "An account switch is already in progress",
+        );
     }
 
     let next_name = &s.ingame_names[payload.index];
