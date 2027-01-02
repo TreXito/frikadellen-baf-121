@@ -93,6 +93,12 @@ pub struct WebSharedState {
     /// (0 = random within the humanization config range). Consumed by the
     /// break executor in main.rs, which pauses, saves state and restarts.
     pub rest_break_tx: tokio::sync::mpsc::UnboundedSender<u64>,
+    /// Last successful external `/api/auctions` response, keyed by account UUID
+    /// and timestamped. The in-game Manage Auctions cache is preferred; this
+    /// covers the window before the first GUI snapshot and keeps the panel's
+    /// 30s poll from hitting Mojang/Hypixel/Coflnet every time.
+    pub auctions_remote_cache:
+        Arc<tokio::sync::Mutex<Option<(String, std::time::Instant, String)>>>,
 }
 
 // ── JSON payloads ────────────────────────────────────────────
@@ -198,7 +204,7 @@ struct PublicProfitResponse {
     bz_points: Vec<(u64, i64)>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct AuctionEntry {
     uuid: String,
     item_name: String,
@@ -1885,6 +1891,45 @@ fn secs_left_now(at_ms: Option<i64>, snapshot_secs: Option<i64>, now_ms: i64) ->
     }
 }
 
+/// How long a successful external auction lookup is reused before retrying.
+const REMOTE_AUCTIONS_CACHE_TTL_SECS: u64 = 60;
+
+/// Cached external `/api/auctions` JSON body for this account. With
+/// `allow_stale = false` only a fresh entry is returned; with `true` any entry
+/// for the same account is usable as an outage fallback.
+async fn cached_remote_auctions(
+    s: &WebSharedState,
+    uuid: &str,
+    allow_stale: bool,
+) -> Option<String> {
+    let guard = s.auctions_remote_cache.lock().await;
+    let (cached_uuid, at, body) = guard.as_ref()?;
+    if cached_uuid != uuid {
+        return None;
+    }
+    if !allow_stale
+        && at.elapsed() >= std::time::Duration::from_secs(REMOTE_AUCTIONS_CACHE_TTL_SECS)
+    {
+        return None;
+    }
+    Some(body.clone())
+}
+
+async fn store_remote_auctions_cache(s: &WebSharedState, uuid: &str, entries: &[AuctionEntry]) {
+    if let Ok(body) = serde_json::to_string(entries) {
+        *s.auctions_remote_cache.lock().await =
+            Some((uuid.to_string(), std::time::Instant::now(), body));
+    }
+}
+
+fn cached_auctions_response(body: String) -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
 async fn get_auctions(State(s): State<WebSharedState>) -> impl IntoResponse {
     // Try locally cached "My Auctions" data first (extracted from in-game GUI).
     // This provides immediate, accurate data without external API calls.
@@ -1931,9 +1976,11 @@ async fn get_auctions(State(s): State<WebSharedState>) -> impl IntoResponse {
                     }),
                 })
                 .collect();
-            if !entries.is_empty() {
-                return Json(entries).into_response();
-            }
+            // The in-game snapshot is authoritative, even when it is empty.
+            // Falling through to external APIs on an empty snapshot made every
+            // 30s poll spend a network request and could surface an external
+            // listing the bot had already sold.
+            return Json(entries).into_response();
         }
     }
 
@@ -1972,6 +2019,11 @@ async fn get_auctions(State(s): State<WebSharedState>) -> impl IntoResponse {
         }
     };
 
+    // Reuse a recent external response before touching the network again.
+    if let Some(body) = cached_remote_auctions(&s, &uuid, false).await {
+        return cached_auctions_response(body);
+    }
+
     let client = match crate::utils::proxy::apply_to_client_builder(
         reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)),
     )
@@ -2006,6 +2058,7 @@ async fn get_auctions(State(s): State<WebSharedState>) -> impl IntoResponse {
                             .unwrap_or(false)
                         {
                             let entries = parse_hypixel_auctions(&data);
+                            store_remote_auctions_cache(&s, &uuid, &entries).await;
                             return Json(entries).into_response();
                         }
                         warn!(
@@ -2036,6 +2089,9 @@ async fn get_auctions(State(s): State<WebSharedState>) -> impl IntoResponse {
         Ok(r) => r,
         Err(e) => {
             warn!("[WebGUI] Failed to fetch auctions from Coflnet: {}", e);
+            if let Some(body) = cached_remote_auctions(&s, &uuid, true).await {
+                return cached_auctions_response(body);
+            }
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({"error": "Failed to fetch auctions"})),
@@ -2048,6 +2104,9 @@ async fn get_auctions(State(s): State<WebSharedState>) -> impl IntoResponse {
         Ok(v) => v,
         Err(e) => {
             warn!("[WebGUI] Failed to parse auctions response: {}", e);
+            if let Some(body) = cached_remote_auctions(&s, &uuid, true).await {
+                return cached_auctions_response(body);
+            }
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": "Failed to parse auction data"})),
@@ -2133,6 +2192,7 @@ async fn get_auctions(State(s): State<WebSharedState>) -> impl IntoResponse {
         })
         .collect();
 
+    store_remote_auctions_cache(&s, &uuid, &entries).await;
     Json(entries).into_response()
 }
 

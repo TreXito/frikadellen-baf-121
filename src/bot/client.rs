@@ -3323,6 +3323,7 @@ fn is_terminal_purchase_failure_message(message: &str) -> bool {
     message.contains("You didn't participate in this auction!")
         || message.contains("This auction wasn't found!")
         || message.contains("The auction wasn't found!")
+        || message.contains("This auction has expired!")
         || message.contains("You cannot view this auction!")
         || message.contains("You cannot afford this auction!")
         || message.contains("don't have the space required to claim")
@@ -3568,6 +3569,15 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     // Exact moment the server accepted the purchase (escrow chat),
                     // captured before the later "You purchased" line arrives.
                     let purchased_at_ms = state.last_buy_escrow_at_ms.write().take();
+                    // The speed was already logged at escrow (so failed attempts
+                    // still show how fast we were); only announce it as a buy now
+                    // that Hypixel has confirmed the purchase.
+                    if let Some(speed_ms) = buy_speed_ms {
+                        let _ = state.event_tx.send(BotEvent::ChatMessage(format!(
+                            "§f[§4BAF§f]: §aAuction bought in {}ms",
+                            speed_ms
+                        )));
+                    }
                     // Drill part-out: if enabled and this looks like a drill, strip its
                     // installed parts (Fuel Tank / Drill Engine / Upgrade Module) before
                     // it is listed. The spawned task re-checks the item's NBT and only
@@ -3598,6 +3608,50 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         purse: state.get_purse(),
                     });
                 }
+            } else if clean_message.contains("Escrow refunded")
+                || clean_message.contains("There was an error with the auction house!")
+                || clean_message.contains("AUCTION_EXPIRED_OR_NOT_FOUND")
+            {
+                // Escrow was rolled back (someone else bought it, or a grace
+                // click was rejected). Report the speed we reached escrow at so
+                // a lost race still shows whether we were slow, then clear the
+                // pending markers so a later purchase can never inherit them.
+                let buy_speed_ms = state.last_buy_speed_ms.write().take();
+                if let Some(speed_ms) = buy_speed_ms {
+                    warn!(
+                        "[AH] Purchase failed after escrow: {} (buy speed: {}ms)",
+                        clean_message, speed_ms
+                    );
+                } else {
+                    warn!("[AH] Purchase failed after escrow: {}", clean_message);
+                }
+                state.escrow_seen.store(false, Ordering::Relaxed);
+                *state.last_buy_via_bed.write() = None;
+                *state.last_buy_escrow_at_ms.write() = None;
+                state.bed_timing_active.store(false, Ordering::Relaxed);
+                state.skip_click_sent.store(false, Ordering::Relaxed);
+                state
+                    .grace_period_spam_active
+                    .store(false, Ordering::Relaxed);
+                let should_close = {
+                    let mut bs = state.bot_state.write();
+                    if *bs == BotState::Purchasing {
+                        *bs = BotState::Idle;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_close {
+                    let window_id = *state.last_window_id.read();
+                    if window_id > 0 {
+                        send_raw_close(&bot, window_id, &state.handlers);
+                    }
+                    reset_bed_skip_before_purchase();
+                    *state.purchase_start_time.write() = None;
+                    *state.pending_purchase_at_ms.write() = None;
+                    clear_pending_purchases(&state);
+                }
             } else if clean_message.contains("Putting coins in escrow") {
                 // "Putting coins in escrow..." — purchase accepted by server.
                 state.escrow_seen.store(true, Ordering::Relaxed);
@@ -3623,10 +3677,9 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 if let Some(start) = start {
                     let speed_ms = start.elapsed().as_millis() as u64;
                     *state.last_buy_speed_ms.write() = Some(speed_ms);
-                    let _ = state.event_tx.send(BotEvent::ChatMessage(format!(
-                        "§f[§4BAF§f]: §aAuction bought in {}ms",
-                        speed_ms
-                    )));
+                    // Log the attempt speed immediately so a failed escrow still
+                    // records whether we were slow. The "bought" chat line waits
+                    // for the confirmed "You purchased" message above.
                     info!("[AH] Buy speed (view-open → escrow): {}ms", speed_ms);
                 }
             } else if *state.bot_state.read() == BotState::Purchasing
@@ -3648,13 +3701,23 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 };
                 if should_close {
                     let window_id = *state.last_window_id.read();
-                    warn!(
-                        "[AH] Terminal purchase failure detected: \"{}\" — closing window {}",
-                        clean_message, window_id
-                    );
+                    let buy_speed_ms = state.last_buy_speed_ms.write().take();
+                    if let Some(speed_ms) = buy_speed_ms {
+                        warn!(
+                            "[AH] Terminal purchase failure detected: \"{}\" — closing window {} (buy speed: {}ms)",
+                            clean_message, window_id, speed_ms
+                        );
+                    } else {
+                        warn!(
+                            "[AH] Terminal purchase failure detected: \"{}\" — closing window {}",
+                            clean_message, window_id
+                        );
+                    }
                     if window_id > 0 {
                         send_raw_close(&bot, window_id, &state.handlers);
                     }
+                    *state.last_buy_via_bed.write() = None;
+                    *state.last_buy_escrow_at_ms.write() = None;
                     state
                         .grace_period_spam_active
                         .store(false, Ordering::Relaxed);
@@ -3673,13 +3736,18 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 *state.bot_state.read(),
                 BotState::ClaimingSold | BotState::ClaimingPurchased
             ) && (clean_message.contains("This auction wasn't found!")
-                || clean_message.contains("The auction wasn't found!"))
+                || clean_message.contains("The auction wasn't found!")
+                || clean_message.contains("This auction has expired!")
+                || clean_message.starts_with("Unknown command"))
             {
-                // "auction wasn't found" during a claim means the auction is already
-                // gone — it was ALREADY claimed/collected (e.g. via Claim All or the
-                // chat CLICK link). No window opens in this case, so the window
-                // handlers never fire and the claim would otherwise hang until the
-                // 60s queue timeout. Treat it as a completed claim, go idle now.
+                // A terminal claim reply means no claim window will open: the
+                // auction is already gone ("wasn't found" / "expired" after
+                // direct /viewauction), or we are not in SkyBlock and /ah was
+                // rejected ("Unknown command"). The window handlers never fire
+                // for these, so without this branch the bot sits in
+                // ClaimingSold/ClaimingPurchased until the 60s queue timeout,
+                // blocking every flip that arrives in that minute. Treat it as
+                // done and go idle now.
                 let was_claiming = {
                     let mut bs = state.bot_state.write();
                     if matches!(*bs, BotState::ClaimingSold | BotState::ClaimingPurchased) {
@@ -3690,7 +3758,14 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     }
                 };
                 if was_claiming {
-                    info!("[Claim] Auction not found (already claimed) — treating as done, going idle");
+                    let reason = if clean_message.starts_with("Unknown command") {
+                        "not in SkyBlock (Unknown command) — aborting claim"
+                    } else if clean_message.contains("has expired") {
+                        "auction expired (already claimed or gone) — aborting claim"
+                    } else {
+                        "auction not found (already claimed) — treating as done"
+                    };
+                    info!("[Claim] {} — going idle", reason);
                     let window_id = *state.last_window_id.read();
                     if window_id > 0 {
                         send_raw_close(&bot, window_id, &state.handlers);
@@ -4896,6 +4971,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // Reset the bed/nugget classifier for THIS purchase.
             *state.last_buy_via_bed.write() = None;
             *state.last_buy_escrow_at_ms.write() = None;
+            *state.last_buy_speed_ms.write() = None;
 
             // Send /viewauction immediately — do NOT wait for tick alignment.
             // The server processes incoming packets at the end of each 50ms
@@ -5469,6 +5545,7 @@ async fn handle_window_interaction(
         *state.pending_purchase_at_ms.write() = None;
         *state.last_buy_via_bed.write() = None;
         *state.last_buy_escrow_at_ms.write() = None;
+        *state.last_buy_speed_ms.write() = None;
         state.fast_buy_clicked.store(false, Ordering::Relaxed);
         state.escrow_seen.store(false, Ordering::Relaxed);
         state.skip_click_sent.store(false, Ordering::Relaxed);
@@ -5517,8 +5594,14 @@ async fn handle_window_interaction(
                 // slot 31.  Uses a Notify that fires instantly when the packet
                 // arrives instead of polling every 10ms.
                 let slot_31_kind = {
+                    // Wait up to 1.5s for ContainerSetContent. 500ms left slow
+                    // windows (contents at ~1.1-2.5s) with slot 31 still "air",
+                    // so this handler exited and the GUI watchdog held the window
+                    // open for 5s before closing. Waiting longer catches the
+                    // content; if it still never arrives the empty-window branch
+                    // below closes immediately instead of sitting for 5s.
                     let poll_deadline =
-                        tokio::time::Instant::now() + tokio::time::Duration::from_millis(500);
+                        tokio::time::Instant::now() + tokio::time::Duration::from_millis(1500);
                     let mut kind;
                     loop {
                         // Register the Notify listener BEFORE reading slots.
@@ -6000,10 +6083,30 @@ async fn handle_window_interaction(
                         clear_pending_purchases(state);
                         send_raw_close(bot, window_id, &state.handlers);
                     }
+                } else {
+                    // air = slot 31 never populated within the poll deadline.
+                    // Nothing was clicked, so close the empty view ourselves
+                    // rather than leaving it to the 5s GUI watchdog.
+                    let should_close = {
+                        let mut bs = state.bot_state.write();
+                        if *bs == BotState::Purchasing {
+                            *bs = BotState::Idle;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_close {
+                        warn!(
+                            "[AH] Slot 31 stayed empty after 1500ms — closing empty view {}",
+                            window_id
+                        );
+                        *state.purchase_start_time.write() = None;
+                        *state.pending_purchase_at_ms.write() = None;
+                        clear_pending_purchases(state);
+                        send_raw_close(bot, window_id, &state.handlers);
+                    }
                 }
-                // air = slot 31 never populated within the poll deadline.
-                // The terminal-failure chat handler or 5s GUI watchdog will
-                // clean up.
             } else if window_title.contains("Confirm Purchase") {
                 // Log time from /viewauction to Confirm Purchase window.
                 // This is the buy-click → server-processes → OpenScreen RTT.
@@ -12321,6 +12424,9 @@ mod tests {
         ));
         assert!(is_terminal_purchase_failure_message(
             "This auction wasn't found!"
+        ));
+        assert!(is_terminal_purchase_failure_message(
+            "This auction has expired!"
         ));
         assert!(is_terminal_purchase_failure_message(
             "You don't have the space required to claim that!"
