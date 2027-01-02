@@ -34,6 +34,11 @@ const REJOIN_MAX_BACKOFF_SECS: u64 = 300;
 /// After this many consecutive rejoin attempts the counter resets so the
 /// backoff does not grow unbounded.
 const REJOIN_MAX_ATTEMPTS: u32 = 5;
+/// How long to stay quiet after the scoreboard's "Server closing" countdown
+/// disappears. Hypixel moves us to a Hub while the island server restarts; a
+/// /is sent immediately after the transfer races that restart and ends in a
+/// Warp timeout, which then makes the guard back off for minutes.
+const SERVER_REBOOT_SETTLE_SECS: u64 = 35;
 
 /// Debounce delay before displaying the `/cofl bz l` profit summary (seconds).
 /// Coflnet sends each flip as a separate chat message; we wait for the full list
@@ -200,6 +205,15 @@ enum IslandRoute<'a> {
     /// Inside SkyBlock (in this area): a plain /is.
     IslandCommand(&'a str),
     /// Outside SkyBlock, or the last /is did not land: /lobby → /play sb.
+    PlaySkyblock,
+}
+
+/// Route kind without the borrowed area string, for change detection in the
+/// island guard loop. A route change means the world moved (island to lobby or
+/// back), not that the same retry failed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IslandRouteKind {
+    Island,
     PlaySkyblock,
 }
 
@@ -2768,6 +2782,7 @@ async fn main() -> Result<()> {
             config_loader: config_loader.clone(),
             flip_diag: flip_diag.clone(),
             rest_break_tx: rest_break_tx.clone(),
+            auctions_remote_cache: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         };
         let web_port = config.web_gui_port;
         tokio::spawn(async move {
@@ -7005,6 +7020,12 @@ async fn main() -> Result<()> {
             let mut island_miss = None;
             // Consecutive /play sb attempts that never reached SkyBlock.
             let mut transfer_stalls: u32 = 0;
+            // Last observed route kind. A change resets the backoff: an
+            // evacuation island -> lobby -> SkyBlock is progress, not a loop.
+            let mut last_route: Option<IslandRouteKind> = None;
+            // Last time the sidebar showed "Server closing". Used to wait out
+            // the scheduled reboot instead of racing /is into a Warp timeout.
+            let mut last_closing_seen: Option<Instant> = None;
 
             loop {
                 sleep(Duration::from_secs(10)).await;
@@ -7016,6 +7037,8 @@ async fn main() -> Result<()> {
                 // deliberate disconnect and do nothing until a restart clears it.
                 if bot_client_island.is_disconnect_requested() {
                     consecutive_rejoin_attempts = 0;
+                    last_route = None;
+                    last_closing_seen = None;
                     continue;
                 }
 
@@ -7024,6 +7047,7 @@ async fn main() -> Result<()> {
                 if skyblock_in_maintenance() {
                     consecutive_rejoin_attempts = 0;
                     transfer_stalls = 0;
+                    last_route = None;
                     continue;
                 }
 
@@ -7033,6 +7057,7 @@ async fn main() -> Result<()> {
                 // from the island — that is NOT a reason to rejoin.
                 if bot_client_island.state() != BotState::Idle {
                     consecutive_rejoin_attempts = 0;
+                    last_route = None;
                     continue;
                 }
 
@@ -7043,11 +7068,48 @@ async fn main() -> Result<()> {
                     continue;
                 }
 
+                // Scheduled reboot: the sidebar counts down "Server closing: 00:XX",
+                // then evicts us to a Hub while the island server restarts. Any
+                // /is sent during that window warps into the restart and gets a
+                // Warp timeout. Wait for the countdown plus a settle beat before
+                // trying to get home. Check this before `sidebar_shows_home`:
+                // while the countdown runs the sidebar can still show the island.
+                if lines.iter().any(|l| l.contains("Server closing")) {
+                    last_closing_seen = Some(Instant::now());
+                    consecutive_rejoin_attempts = 0;
+                    last_route = None;
+                    continue;
+                }
+                if last_closing_seen
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(SERVER_REBOOT_SETTLE_SECS))
+                {
+                    consecutive_rejoin_attempts = 0;
+                    last_route = None;
+                    continue;
+                }
+
                 if sidebar_shows_home(&lines) {
                     consecutive_rejoin_attempts = 0;
                     island_miss = None;
                     transfer_stalls = 0;
+                    last_route = None;
+                    last_closing_seen = None;
                     continue;
+                }
+
+                let route_kind =
+                    match island_guard_route(current_skyblock_area(&lines).as_deref(), island_miss)
+                    {
+                        IslandRoute::IslandCommand(_) => IslandRouteKind::Island,
+                        IslandRoute::PlaySkyblock => IslandRouteKind::PlaySkyblock,
+                    };
+                // A changed route (island -> lobby, or lobby -> SkyBlock) is a
+                // real world transfer, not a repeated failure. Reset the backoff
+                // so the first /lobby -> /play sb after an evacuation goes out on
+                // this round instead of waiting 2 minutes.
+                if last_route != Some(route_kind) {
+                    consecutive_rejoin_attempts = 0;
+                    last_route = Some(route_kind);
                 }
 
                 consecutive_rejoin_attempts += 1;
